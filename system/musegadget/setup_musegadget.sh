@@ -10,7 +10,9 @@
 # wheels), the one PyPI dependency (websockets) taken from the SDK's own
 # hash-pinned requirements.lock, the package itself installed with --no-deps
 # -- but rooted at /data, with the manager process musegadgetd as the
-# supervisor instead of systemd.
+# supervisor instead of systemd. Like upstream, the venv is built with uv
+# (AGNOS ships /usr/bin/uv): the system python has no ensurepip, so
+# `python3 -m venv` cannot bootstrap pip here.
 #
 # Everything under /data/musegadget is owned by the comma account: /data is
 # comma's on this device, and the service's state must stay readable and
@@ -37,12 +39,14 @@ VENV="$ROOT/venv"
 SRC="$ROOT/src-$SDK_REF"
 TARBALL_URL="https://codeload.github.com/$SDK_REPO/tar.gz/$SDK_REF"
 PYTHON="${PYTHON:-/usr/bin/python3}"
+UV="${UV:-/usr/bin/uv}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'setup_musegadget: %s\n' "$*" >&2; exit 1; }
 
 [ -d /data ] || die "/data not found; run this on the comma"
 [ -x "$PYTHON" ] || die "no system python3 at $PYTHON"
+[ -x "$UV" ] || die "no uv at $UV"
 command -v curl >/dev/null || die "curl not found"
 
 # The BLE side needs the system's dbus and gi bindings, and the Noise
@@ -76,12 +80,12 @@ done
 installed_ref="$(cat "$ROOT/VERSION" 2>/dev/null || true)"
 if [ ! -x "$VENV/bin/musegadget" ] || [ "$installed_ref" != "$SDK_REF" ]; then
   rm -rf "$VENV"
-  "$PYTHON" -m venv --system-site-packages "$VENV" || die "python3 -m venv failed; AGNOS may lack the venv module"
+  "$UV" venv --python "$PYTHON" --system-site-packages "$VENV" || die "uv venv failed"
   # Binary-only, so a missing aarch64 wheel fails fast instead of
   # falling back to a source build the device cannot afford.
-  "$VENV/bin/python" -m pip install --no-cache-dir --only-binary=:all: \
+  "$UV" pip install --python "$VENV/bin/python" --only-binary=:all: \
     -r "$SRC/linux/src/musegadget/data/requirements.lock"
-  "$VENV/bin/python" -m pip install --no-cache-dir --no-deps "$SRC/linux"
+  "$UV" pip install --python "$VENV/bin/python" --no-deps "$SRC/linux"
   printf '%s\n' "$SDK_REF" > "$ROOT/VERSION"
 fi
 
