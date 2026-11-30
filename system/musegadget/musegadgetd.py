@@ -14,34 +14,43 @@ MUSEGADGET_RUN_AS, never run as the service account. Everything under
 /data/musegadget is owned by comma, so the state dir stays readable
 and writable whichever of root or comma the manager runs as.
 
-If the install does not exist yet, main() waits for it instead of
-exiting: enabling the param before running setup is then harmless,
-and the service starts on its own once setup lands. The process is
-registered with restart_if_crash, so if the SDK exits while the param
-stays on, the manager starts it again; the SDK's own reconnect loop
-makes exits rare, and an unpaired service simply waits.
+Two startup gates are checked here instead of letting the SDK hit
+them itself, because the manager restarts a dead process and the
+SDK's refusal exit (78) would loop:
+- No install yet: wait for setup_musegadget.sh to land. Enabling the
+  param before running setup is then harmless.
+- Trust store: the SDK refuses to connect while the system store
+  trusts a compromised root, and AGNOS's store does. The daemon
+  points OpenSSL at a filtered bundle next to the install
+  (SSL_CERT_FILE / SSL_CERT_DIR), regenerating it with
+  filter_ca_bundle.py whenever the system bundle is newer, and
+  pre-checks it with the SDK's own tls check -- waiting and logging
+  rather than execing into the refusal if anything is unusable,
+  including a broken venv (whose failure is reported, not raised).
+
+The process is registered with restart_if_crash, so if the SDK exits
+while the param stays on, the manager starts it again; the SDK's own
+reconnect loop makes exits rare, and an unpaired service simply waits.
 
 This module is imported by the manager at every start, so imports
 stay minimal (stdlib plus swaglog) with no side effects; all work
 happens in main().
 """
 import os
+import ssl
+import subprocess
 import time
 
 from openpilot.common.swaglog import cloudlog
 
 MUSEGADGET_ROOT = "/data/musegadget"
 RUN_AS = "comma"
-INSTALL_POLL_S = 30
+POLL_S = 30
+
+TRUST_CHECK = "from musegadget import tls; raise SystemExit(tls.trust_store_problem() or 0)"
 
 
-def main() -> None:
-  cli = os.path.join(MUSEGADGET_ROOT, "venv", "bin", "musegadget")
-  if not os.access(cli, os.X_OK):
-    cloudlog.warning("musegadgetd: no Muse Gadget install at %s yet; waiting for setup_musegadget.sh", MUSEGADGET_ROOT)
-    while not os.access(cli, os.X_OK):
-      time.sleep(INSTALL_POLL_S)
-
+def gadget_env() -> dict:
   env = dict(os.environ)
   # /run and /var/lib are on the read-only root fs; keep the runtime
   # socket and all persistent state (identity, pairing, SDK token)
@@ -51,7 +60,69 @@ def main() -> None:
   env["MUSEGADGET_COMMANDS_DIR"] = os.path.join(MUSEGADGET_ROOT, "commands.d")
   env["MUSEGADGET_RUN_AS"] = RUN_AS
   env["PYTHONUNBUFFERED"] = "1"
+  # The filtered trust store (see filter_ca_bundle.py). It leaks to
+  # the commands Muse sends, which is fine: it is the correct store.
+  env["SSL_CERT_FILE"] = os.path.join(MUSEGADGET_ROOT, "ca-bundle.crt")
+  env["SSL_CERT_DIR"] = os.path.join(MUSEGADGET_ROOT, "ca-dir")
+  return env
 
+
+def _last_line(text: str) -> str:
+  lines = [line for line in text.strip().splitlines() if line.strip()]
+  return lines[-1] if lines else ""
+
+
+def _refresh_bundle(env: dict, python: str) -> str | None:
+  """Regenerate the filtered CA bundle if it is missing or the system
+  bundle is newer. Returns a problem string, or None when fresh."""
+  bundle = env["SSL_CERT_FILE"]
+  source = ssl.get_default_verify_paths().cafile
+  try:
+    if os.path.isfile(bundle) and (source is None or os.path.getmtime(bundle) >= os.path.getmtime(source)):
+      return None
+  except OSError:
+    pass  # fall through and try to regenerate
+  script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "filter_ca_bundle.py")
+  clean_env = {k: v for k, v in env.items() if not k.startswith("SSL_CERT")}
+  try:
+    regen = subprocess.run([python, script, bundle], env=clean_env, capture_output=True, text=True, timeout=60)
+  except (OSError, subprocess.TimeoutExpired) as e:
+    return f"CA bundle refresh could not run: {e}"
+  if regen.returncode != 0:
+    return f"CA bundle refresh failed: {_last_line(regen.stderr)}"
+  cloudlog.info("musegadgetd: %s", _last_line(regen.stdout))
+  return None
+
+
+def startup_problem(env: dict) -> str | None:
+  cli = os.path.join(MUSEGADGET_ROOT, "venv", "bin", "musegadget")
+  if not os.access(cli, os.X_OK):
+    return f"no Muse Gadget install at {MUSEGADGET_ROOT} yet; run system/musegadget/setup_musegadget.sh"
+  python = os.path.join(MUSEGADGET_ROOT, "venv", "bin", "python")
+
+  problem = _refresh_bundle(env, python)
+  if problem is not None:
+    return problem
+
+  try:
+    check = subprocess.run([python, "-c", TRUST_CHECK], env=env, capture_output=True, text=True, timeout=60)
+  except (OSError, subprocess.TimeoutExpired) as e:
+    return f"trust store check could not run: {e}"
+  if check.returncode != 0:
+    return f"trust store not usable: {_last_line(check.stderr)}"
+  return None
+
+
+def main() -> None:
+  env = gadget_env()
+  last_problem = None
+  while (problem := startup_problem(env)) is not None:
+    if problem != last_problem:
+      cloudlog.warning("musegadgetd: waiting: %s", problem)
+      last_problem = problem
+    time.sleep(POLL_S)
+
+  cli = os.path.join(MUSEGADGET_ROOT, "venv", "bin", "musegadget")
   cloudlog.info("musegadgetd: starting Muse Gadget service from %s (commands run as %s)", MUSEGADGET_ROOT, RUN_AS)
   os.execvpe(cli, [cli, "run"], env)
 

@@ -14,6 +14,12 @@
 # (AGNOS ships /usr/bin/uv): the system python has no ensurepip, so
 # `python3 -m venv` cannot bootstrap pip here.
 #
+# Trust store: the SDK refuses to connect while the system store trusts
+# a compromised root, and AGNOS's ca-certificates still ships one. Root
+# is read-only, so instead this writes a filtered copy of the system
+# bundle (filter_ca_bundle.py, using the SDK's own distrust list) and
+# the daemon points OpenSSL at it via SSL_CERT_FILE / SSL_CERT_DIR.
+#
 # Everything under /data/musegadget is owned by the comma account: /data is
 # comma's on this device, and the service's state must stay readable and
 # writable whether the manager runs the service as root or as comma. If
@@ -37,6 +43,7 @@ SDK_REF="fba3bfc450211e3d5a1726379edff6d5b54c2c1c"
 ROOT="/data/musegadget"
 VENV="$ROOT/venv"
 SRC="$ROOT/src-$SDK_REF"
+SETUP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 TARBALL_URL="https://codeload.github.com/$SDK_REPO/tar.gz/$SDK_REF"
 PYTHON="${PYTHON:-/usr/bin/python3}"
 UV="${UV:-/usr/bin/uv}"
@@ -88,6 +95,10 @@ if [ ! -x "$VENV/bin/musegadget" ] || [ "$installed_ref" != "$SDK_REF" ]; then
   "$UV" pip install --python "$VENV/bin/python" --no-deps "$SRC/linux"
   printf '%s\n' "$SDK_REF" > "$ROOT/VERSION"
 fi
+
+# --- filtered CA bundle + empty CA dir for the daemon's SSL_CERT_* ---
+"$VENV/bin/python" "$SETUP_DIR/filter_ca_bundle.py" "$ROOT/ca-bundle.crt" || die "CA bundle filtering failed"
+mkdir -p "$ROOT/ca-dir"
 
 # --- optional SDK token, from the environment only ---
 if [ -n "${MUSEGADGET_SDK_TOKEN:-}" ]; then
