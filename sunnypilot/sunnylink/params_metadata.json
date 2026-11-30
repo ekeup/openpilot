@@ -737,6 +737,10 @@
     "title": "Model Runner Type Cache",
     "description": ""
   },
+  "MuseGadgetEnabled": {
+    "title": "Muse Gadget Enabled",
+    "description": ""
+  },
   "NetworkMetered": {
     "title": "Network Usage",
     "description": "",

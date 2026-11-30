@@ -223,6 +223,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // params file whose key is not in this map.
     {"BluetoothEnabled", {PERSISTENT, BOOL, "0"}},
 
+    // Muse Gadget: gates the musegadgetd manager process, which runs the
+    // Muse Gadgets Linux SDK service anchored at /data/musegadget.
+    {"MuseGadgetEnabled", {PERSISTENT, BOOL, "0"}},
+
     // Backup Manager params
     {"BackupManager_CreateBackup", {PERSISTENT, BOOL}},
     {"BackupManager_RestoreVersion", {PERSISTENT, STRING}},
