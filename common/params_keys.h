@@ -216,6 +216,13 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SunnylinkEnabled", {PERSISTENT, BOOL, "1"}},
     {"SunnylinkTempFault", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL, "0"}},
 
+    // StarPilot AGNOS params: read by OS services, not by openpilot itself.
+    // starpilot-bluetooth-radio.service's ExecCondition checks that
+    // /data/params/d/BluetoothEnabled contains "1". It must be registered
+    // here: Params::clearAll (run at every manager start) deletes any
+    // params file whose key is not in this map.
+    {"BluetoothEnabled", {PERSISTENT, BOOL, "0"}},
+
     // Backup Manager params
     {"BackupManager_CreateBackup", {PERSISTENT, BOOL}},
     {"BackupManager_RestoreVersion", {PERSISTENT, STRING}},

@@ -105,6 +105,10 @@
     "title": "Blinker Pause Lateral Control",
     "description": ""
   },
+  "BluetoothEnabled": {
+    "title": "Bluetooth Enabled",
+    "description": ""
+  },
   "BootCount": {
     "title": "Boot Count",
     "description": ""
