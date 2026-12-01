@@ -7,6 +7,7 @@ import wave
 from cereal import car, messaging, custom
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
@@ -34,6 +35,30 @@ if HARDWARE.get_device_type() == "tizi":
 
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
+
+
+_WAKE_PARAMS = None
+
+
+def wake_mic_claimed() -> bool:
+  """True while the Muse wake-word feature claims the comma's
+  microphone (both gadget params on). micd is gated off for
+  exactly that condition (system/manager/process_config.py,
+  use_musegadget_wakeword -- keep the two predicates in sync),
+  so no soundPressure arrives and the adaptive volume below
+  would sit at MIN_VOLUME (0.1, -20 dB) for the whole drive;
+  the pin in soundd_thread holds MAX_VOLUME instead -- Erik's
+  decision (2026-11-30): alerts at full volume while the wake
+  feature owns the mic. Read defensively and never allowed to
+  raise: soundd is not restart_if_crash, so an exception here
+  would cost audible alerts for the drive."""
+  global _WAKE_PARAMS
+  try:
+    if _WAKE_PARAMS is None:
+      _WAKE_PARAMS = Params()
+    return bool(_WAKE_PARAMS.get_bool("MuseGadgetEnabled")) and bool(_WAKE_PARAMS.get_bool("MuseGadgetWakeWordEnabled"))
+  except Exception:
+    return False
 
 
 sound_list_sp: dict[int, tuple[str, int | None, float]] = {
@@ -82,6 +107,18 @@ class Soundd(QuietMode):
     self.current_alert = AudibleAlert.none
     self.current_volume = MIN_VOLUME
     self.current_sound_frame = 0
+
+    # Wake-word volume pin (see wake_mic_claimed): evaluated at
+    # init on the param predicate alone -- no soundPressure can
+    # have arrived yet -- and re-checked at ~1 Hz in the loop,
+    # where the topic's absence is the second trigger.
+    self._pin_param = wake_mic_claimed()
+    self._pin_param_at = time.monotonic()
+    self._pin_active = self._pin_param
+    self._pin_err_logged = False
+    self._pin_edge_log_at = -30.0  # so the first edge always logs, even at low uptime
+    if self._pin_param:
+      self.current_volume = MAX_VOLUME
 
     self.ramp_start_volume = MIN_VOLUME
     self.ramp_start_time = 0.
@@ -155,6 +192,49 @@ class Soundd(QuietMode):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
     return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
+  def update_volume_pin(self, sm):
+    """The wake-word volume pin: while the wake feature claims
+    the mic (micd gated off, so no soundPressure can arrive) --
+    or while soundPressure is absent for ANY reason, including
+    an unrelated micd death -- hold current_volume at
+    MAX_VOLUME instead of the frozen MIN_VOLUME the adaptive
+    path leaves behind. The param half of the trigger is
+    re-read at ~1 Hz, not per tick. Fully wrapped: soundd is
+    not restart_if_crash, so nothing in here may ever raise
+    into the loop -- and a persistent pin failure logs once,
+    because failing silent here fails in the dangerous
+    direction (quiet alerts all drive)."""
+    try:
+      now = time.monotonic()
+      if now - self._pin_param_at >= 1.0:
+        self._pin_param_at = now
+        self._pin_param = wake_mic_claimed()
+      active = self._pin_param or not sm.alive['soundPressure']
+      self._pin_err_logged = False  # a healthy tick re-arms the log-once
+      if active:
+        self.current_volume = MAX_VOLUME
+      if active != self._pin_active:
+        self._pin_active = active
+        # Edge logs are throttled: a flapping micd must not spam.
+        if now - self._pin_edge_log_at >= 30.0:
+          self._pin_edge_log_at = now
+          if active:
+            cloudlog.warning("soundd: alert volume pinned to full (%s)",
+                             "wake feature claims the mic" if self._pin_param else "soundPressure absent")
+          else:
+            cloudlog.info("soundd: alert volume pin released; adaptive volume resumed")
+    except Exception:
+      # Fail LOUD, not silent: a pin that cannot run must not
+      # leave alerts at the frozen minimum it exists to prevent.
+      # A bare attribute assignment cannot itself raise.
+      self.current_volume = MAX_VOLUME
+      if not self._pin_err_logged:
+        self._pin_err_logged = True
+        try:
+          cloudlog.exception("soundd: volume pin failed; holding full volume")
+        except Exception:
+          pass
+
   @retry(attempts=10, delay=3)
   def get_stream(self, sd):
     # reload sounddevice to reinitialize portaudio
@@ -181,6 +261,12 @@ class Soundd(QuietMode):
         if sm.updated['soundPressure']:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
           self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+
+        # Wake-word volume pin, at the SPL-assignment site so
+        # warningImmediate's ramp below (max of current and
+        # ramp) composes instead of fighting. QuietMode still
+        # decides WHICH alerts play; this only sets the level.
+        self.update_volume_pin(sm)
 
         self.get_audible_alert(sm)
 

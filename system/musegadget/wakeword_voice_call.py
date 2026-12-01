@@ -161,6 +161,15 @@ if __name__ == "__main__":
 
   argv = ["voice-call",
           "--vm-id", os.environ["MUSEGADGET_VM_ID"],
-          "--live", "--wake-word",
-          "--wake-sensitivity", os.environ.get("MUSEGADGET_WAKE_SENSITIVITY", "default")]
+          "--live"]
+  if os.environ.get("MUSEGADGET_CALL_ONLY") == "1":
+    # Mic-trigger mode (Bluetooth audio on): the separate
+    # detector process on the comma's own microphone already
+    # heard the wake word -- detection over the hands-free
+    # channel is dead, so it never happens in this client.
+    # Admit the call immediately instead of listening again.
+    pass
+  else:
+    argv += ["--wake-word",
+             "--wake-sensitivity", os.environ.get("MUSEGADGET_WAKE_SENSITIVITY", "default")]
   sys.exit(main(argv))

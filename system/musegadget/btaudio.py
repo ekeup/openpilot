@@ -57,6 +57,8 @@ ROOT_DIR = "/data/musegadget-root"
 ROOT_MAIN_CONF = os.path.join(ROOT_DIR, "bluetooth-main.conf")
 ROOT_BTAUDIO = os.path.join(ROOT_DIR, "btaudio.py")
 ROOT_LAUNCHER = os.path.join(ROOT_DIR, "snd_guard_launch.py")
+ROOT_DET_LAUNCHER = os.path.join(ROOT_DIR, "det_guard_launch.py")
+ROOT_CAPTURE_SND = os.path.join(ROOT_DIR, "capture-snd")
 ROOT_APPLY = os.path.join(ROOT_DIR, "apply_bt_audio.sh")
 ROOT_EMPTY_SND = os.path.join(ROOT_DIR, "empty-snd")
 ROOT_STAMP = os.path.join(ROOT_DIR, "STAMP")
@@ -292,11 +294,13 @@ def root_artifacts_problem(tree_musegadget_dir: str) -> str | None:
   sources this supervisor was launched from; otherwise the reason
   the Bluetooth path must wait (setup missing, or stale after a
   branch update)."""
-  for path in (ROOT_BTAUDIO, ROOT_LAUNCHER, ROOT_APPLY):
+  for path in (ROOT_BTAUDIO, ROOT_LAUNCHER, ROOT_DET_LAUNCHER, ROOT_APPLY):
     if not os.path.isfile(path):
       return f"bluetooth audio not installed; run system/musegadget/setup_musegadget_btaudio.sh (missing {path})"
   if not os.path.isdir(ROOT_EMPTY_SND):
     return "bluetooth audio not installed; run system/musegadget/setup_musegadget_btaudio.sh (missing empty-snd)"
+  if not os.path.isdir(ROOT_CAPTURE_SND):
+    return "bluetooth audio not installed; run system/musegadget/setup_musegadget_btaudio.sh (missing capture-snd)"
   try:
     with open(ROOT_STAMP) as f:
       stamp = json.load(f)
@@ -305,6 +309,7 @@ def root_artifacts_problem(tree_musegadget_dir: str) -> str | None:
   pairs = (
     ("btaudio.py", os.path.join(tree_musegadget_dir, "btaudio.py"), ROOT_BTAUDIO),
     ("snd_guard_launch.py", os.path.join(tree_musegadget_dir, "snd_guard_launch.py"), ROOT_LAUNCHER),
+    ("det_guard_launch.py", os.path.join(tree_musegadget_dir, "det_guard_launch.py"), ROOT_DET_LAUNCHER),
   )
   for key, tree_path, root_path in pairs:
     tree_hash = _sha256_file(tree_path)

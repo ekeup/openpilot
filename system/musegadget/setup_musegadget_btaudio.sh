@@ -7,13 +7,18 @@
 #
 # Run AFTER setup_musegadget.sh and setup_musegadget_wakeword.sh.
 # What it does:
-# - Installs root-owned copies of btaudio.py, snd_guard_launch.py
-#   and apply_bt_audio.sh under /data/musegadget-root, plus an
-#   empty directory the guard launcher bind-mounts over /dev/snd
-#   for Bluetooth-mode voice clients. Root-owned copies mean a
-#   branch checkout cannot change what runs as root; a STAMP file
-#   records their hashes and the wake supervisor refuses to use
-#   stale copies after a branch update (re-run this script).
+# - Installs root-owned copies of btaudio.py, snd_guard_launch.py,
+#   det_guard_launch.py and apply_bt_audio.sh under
+#   /data/musegadget-root, plus an empty directory the client guard
+#   launcher bind-mounts over /dev/snd for Bluetooth-mode voice
+#   clients, and a capture-snd staging directory (placeholder
+#   files only) the detector guard launcher binds the real
+#   capture/control nodes onto before mounting it over /dev/snd
+#   for the capture-only wake-word detector. Root-owned copies
+#   mean a branch checkout cannot change what runs as root; a
+#   STAMP file records their hashes and the wake supervisor
+#   refuses to use stale copies after a branch update (re-run
+#   this script).
 # - Runs the apply: /etc/bluetooth/main.conf gains a generated
 #   bind-mounted superset presenting the adapter as a phone
 #   (Class 0x5A020C, name "Erik's Comma") next to the base
@@ -76,8 +81,14 @@ fi
 COMMA_GROUP="$(id -gn comma)"
 
 # --- root-owned artifacts (atomic replace, root:root) ---
-install -d -m 0755 -o root -g root "$RROOT" "$RROOT/empty-snd"
-for f in btaudio.py snd_guard_launch.py apply_bt_audio.sh; do
+install -d -m 0755 -o root -g root "$RROOT" "$RROOT/empty-snd" "$RROOT/capture-snd"
+# Placeholder files the detector guard launcher bind-mounts the
+# real capture/control nodes onto (inside its private namespace;
+# the placeholders themselves are never device nodes).
+for n in controlC0 pcmC0D0c; do
+  [ -e "$RROOT/capture-snd/$n" ] || install -m 0644 -o root -g root /dev/null "$RROOT/capture-snd/$n"
+done
+for f in btaudio.py snd_guard_launch.py det_guard_launch.py apply_bt_audio.sh; do
   install -m 0755 -o root -g root "$HERE/$f" "$RROOT/.$f.tmp"
   mv "$RROOT/.$f.tmp" "$RROOT/$f"
 done
@@ -89,7 +100,7 @@ done
 import hashlib, json, os, sys
 here, rroot = sys.argv[1], sys.argv[2]
 stamp = {}
-for name in ("btaudio.py", "snd_guard_launch.py"):
+for name in ("btaudio.py", "snd_guard_launch.py", "det_guard_launch.py"):
     with open(os.path.join(here, name), "rb") as f:
         stamp[name] = hashlib.sha256(f.read()).hexdigest()
 tmp = os.path.join(rroot, ".STAMP.tmp")
@@ -113,6 +124,7 @@ say "applying the bluetooth audio system configuration"
 # the real sound devices.
 [ -n "$(ls /dev/snd 2>/dev/null)" ] || die "cannot verify the guard: /dev/snd is empty in this namespace"
 "$PYTHON" -I -B "$RROOT/snd_guard_launch.py" --selftest </dev/null || die "guard launcher selftest failed"
+"$PYTHON" -I -B "$RROOT/det_guard_launch.py" --selftest </dev/null || die "detector guard launcher selftest failed"
 
 verify_out="$("$PYTHON" -I -B "$RROOT/btaudio.py" --verify || true)"
 say "$verify_out"

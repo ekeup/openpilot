@@ -354,7 +354,27 @@ class MuseStatusBigButton(BigButton):
       self.set_value("unknown")
       return
     if self._kind == "listener":
-      self.set_value("armed" if status.get("listener_running") else "off")
+      # listener_state (published by musegadgetwakewordd since the
+      # mic-trigger build) distinguishes the detector's states:
+      # in Bluetooth mode the detector only arms with a ready
+      # hands-free device, and "waiting" says so honestly instead
+      # of reading "off". Older status files have no such key and
+      # fall back to the running flag.
+      state = status.get("listener_state")
+      if state == "waiting":
+        self.set_value("waiting for bluetooth device")
+      elif state == "starting":
+        self.set_value("starting")
+      elif state == "in-call":
+        self.set_value("in call")
+      elif state == "latched":
+        self.set_value("disarmed (latched)")
+      elif state == "fault":
+        self.set_value("disarmed (audio fault)")
+      elif state in ("armed", "off"):
+        self.set_value(state)
+      else:
+        self.set_value("armed" if status.get("listener_running") else "off")
     else:
       if not status.get("bt_mode"):
         self.set_value("off")

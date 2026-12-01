@@ -77,6 +77,22 @@ def use_musegadget(started, params, CP: car.CarParams) -> bool:
 def use_musegadget_wakeword(started, params, CP: car.CarParams) -> bool:
   return bool(params.get_bool("MuseGadgetEnabled")) and bool(params.get_bool("MuseGadgetWakeWordEnabled"))
 
+def use_micd(started, params, CP: car.CarParams) -> bool:
+  # While the Muse wake-word feature is on, its listener holds
+  # the comma's capture device (in Bluetooth audio mode the
+  # capture-only detector; in parent mode the voice client
+  # itself). micd would lose the open, burn its 10x3s retry
+  # window and die for the drive, so it is gated off for exactly
+  # the wake feature's condition. A gated-off micd produces no
+  # process_not_running fault (shouldBeRunning is false for a
+  # process the manager never starts), and toggling the feature
+  # off restores micd at the next manager tick -- no reboot.
+  # What is lost while gated: soundPressure (soundd is its only
+  # functional consumer; it pins alert volume to full while the
+  # topic is absent -- see selfdrive/ui/soundd.py) and the
+  # soundPressure/rawAudioData log topics.
+  return iscar(started, params, CP) and not use_musegadget_wakeword(started, params, CP)
+
 def sunnylink_ready_shim(started, params, CP: car.CarParams) -> bool:
   """Shim for sunnylink_ready to match the process manager signature."""
   return sunnylink_ready(params)
@@ -124,7 +140,7 @@ procs = [
   PythonProcess("webcamerad", "tools.webcam.camerad", driverview, enabled=WEBCAM),
   PythonProcess("proclogd", "system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "system.journald", only_onroad, platform.system() != "Darwin"),
-  PythonProcess("micd", "system.micd", iscar),
+  PythonProcess("micd", "system.micd", use_micd),
   PythonProcess("timed", "system.timed", always_run, enabled=not PC),
 
   PythonProcess("modeld", "selfdrive.modeld.modeld", and_(only_onroad, is_stock_model)),
