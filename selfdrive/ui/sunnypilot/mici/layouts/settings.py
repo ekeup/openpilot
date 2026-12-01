@@ -4,6 +4,10 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import os
+import subprocess
+
+from openpilot.common.basedir import BASEDIR
 from openpilot.selfdrive.ui.mici.layouts.settings import settings as OP
 from openpilot.selfdrive.ui.mici.layouts.settings.settings import SettingsBigButton
 from openpilot.selfdrive.ui.mici.layouts.settings.device import DeviceLayoutMici
@@ -14,6 +18,8 @@ from openpilot.selfdrive.ui.sunnypilot.mici.layouts.models import ModelsLayoutMi
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr
+
+BT_PAIR_MODE_SCRIPT = os.path.join(BASEDIR, "system/musegadget/bt_pair_mode.py")
 
 ICON_SIZE = 70
 BIG_ICON_SIZE = 110
@@ -40,6 +46,14 @@ class SettingsLayoutSP(OP.SettingsLayout):
     models_btn = SettingsBigButton(tr("models"), "", gui_app.texture("../../sunnypilot/selfdrive/assets/offroad/icon_models.png", ICON_SIZE, ICON_SIZE))
     models_btn.set_click_callback(lambda: gui_app.push_widget(models_panel))
 
+    # Pair an external Bluetooth device (the car head unit first,
+    # headsets later). Erik's placement (2026-12-01): this button
+    # lives here in the sunnypilot settings section, NOT in the
+    # sunnylink menu with the other Muse controls.
+    pair_bt_btn = SettingsBigButton(tr("pair bluetooth"), "", gui_app.texture("icons_mici/settings/comma_icon.png", 55, 55))
+    pair_bt_btn.set_click_callback(self._handle_pair_bluetooth)
+    self._pair_bt_btn = pair_bt_btn
+
     # onroad: enable button sits at the front (left of toggles)
     self._enable_offroad_btn_onroad = BigCircleButton(self.icon_offroad_enable, red=True)
     self._enable_offroad_btn_onroad.set_click_callback(lambda: self._handle_always_offroad(True))
@@ -58,6 +72,7 @@ class SettingsLayoutSP(OP.SettingsLayout):
 
     items.insert(1, sunnylink_btn)
     items.insert(2, models_btn)
+    items.insert(3, pair_bt_btn)
 
     # front slots (only one ever visible at a time): exit-always-offroad, then enable-onroad
     items.insert(0, self._enable_offroad_btn_onroad)
@@ -71,6 +86,24 @@ class SettingsLayoutSP(OP.SettingsLayout):
 
   def _update_state(self):
     super()._update_state()
+
+  def _handle_pair_bluetooth(self):
+    icon = gui_app.texture("icons_mici/settings/comma_icon.png", 64, 64)
+
+    def _start_pairing():
+      if not os.path.isfile(BT_PAIR_MODE_SCRIPT):
+        gui_app.push_widget(BigDialog(tr("pairing unavailable"), tr("bluetooth pairing helper not found")))
+        return
+      try:
+        subprocess.Popen(["/usr/bin/python3", BT_PAIR_MODE_SCRIPT],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        gui_app.push_widget(BigDialog(tr("pairing mode on"), tr("discoverable for 2 minutes - add the comma from the other device")))
+      except OSError:
+        gui_app.push_widget(BigDialog(tr("pairing unavailable"), tr("bluetooth pairing helper not found")))
+
+    dlg = BigConfirmationDialog(tr("slide to pair bluetooth"), icon, confirm_callback=_start_pairing)
+    gui_app.push_widget(dlg)
 
   def _handle_always_offroad(self, enable: bool):
 

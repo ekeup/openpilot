@@ -4,6 +4,11 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import json
+import os
+import subprocess
+import time
+
 import pyray as rl
 
 from collections.abc import Callable
@@ -185,15 +190,17 @@ class LanePositionBigButton(BigButton):
 
 
 WAKE_SENSITIVITY_OPTIONS = ["low", "default", "high"]
+WAKE_SENSITIVITY_LABELS = {"low": "Low", "default": "Normal", "high": "High"}
 
 
 class MuseWakeSensitivityBigButton(BigButton):
   # The wake-word listener's sensitivity (MuseGadgetWakeSensitivity,
   # read by musegadgetwakewordd when it launches the listener; a
   # change takes effect at the next listener restart). Cycles the
-  # three stops the SDK detector supports. Lives here with the
-  # other Muse controls per Erik's rule that Muse settings
-  # belong in the sunnylink menu (2026-12-01).
+  # three stops the SDK detector supports, displayed as Low /
+  # Normal / High after the driver-monitoring pattern. Lives here
+  # with the other Muse controls per Erik's rule that Muse
+  # settings belong in the sunnylink menu (2026-12-01).
   def __init__(self):
     super().__init__(tr("wake sensitivity"), "")
     self.refresh()
@@ -204,7 +211,7 @@ class MuseWakeSensitivityBigButton(BigButton):
     return val if val in WAKE_SENSITIVITY_OPTIONS else "default"
 
   def refresh(self):
-    self.set_value(self._get_val())
+    self.set_value(WAKE_SENSITIVITY_LABELS[self._get_val()])
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)
@@ -212,6 +219,149 @@ class MuseWakeSensitivityBigButton(BigButton):
     nxt = WAKE_SENSITIVITY_OPTIONS[(WAKE_SENSITIVITY_OPTIONS.index(cur) + 1) % len(WAKE_SENSITIVITY_OPTIONS)]
     ui_state.params.put("MuseGadgetWakeSensitivity", nxt)
     self.refresh()
+
+
+MUSE_BT_DEVICE_TXT = "/data/musegadget/btaudio/device.txt"
+MUSE_PAIRING_JSON = "/data/musegadget/state/pairing.json"
+MUSE_STATUS_JSON = "/data/musegadget/wakeword/status.json"
+
+import re as _re
+
+_BDADDR_RE = _re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+
+def _muse_bt_pin() -> str:
+  """The pinned Bluetooth audio device address from the pin file
+  the supervisor's gate reads (btaudio.read_device_pin), or ""
+  when unpinned (= any ready paired device may be used)."""
+  try:
+    with open(MUSE_BT_DEVICE_TXT) as f:
+      return f.read().strip().upper()
+  except OSError:
+    return ""
+
+
+def _muse_paired_devices():
+  """Addresses of devices paired with the comma, from
+  bluetoothctl, or None when the enumeration itself failed (a
+  failed enumeration must not turn a valid pin into "auto").
+  Press-time only: this shells out, and refresh() must stay
+  cheap enough for the panel's update cadence. Entries are
+  validated against the same address shape the gate accepts,
+  so a malformed line can never be written as a pin (the gate
+  would read it as an invalid pin and fail closed)."""
+  try:
+    out = subprocess.run(["bluetoothctl", "devices", "Paired"], capture_output=True, text=True, timeout=5)
+    if out.returncode != 0:
+      return None
+    addrs = []
+    for line in out.stdout.splitlines():
+      parts = line.split()
+      if len(parts) >= 2 and parts[0] == "Device" and _BDADDR_RE.match(parts[1]):
+        addrs.append(parts[1].upper())
+    return addrs
+  except (OSError, subprocess.SubprocessError):
+    return None
+
+
+_muse_status_cache = {"at": 0.0, "data": None}
+
+
+def _muse_status():
+  """The supervisor's published status, shared by the status
+  buttons and cached for a second (the panel refreshes often;
+  the file changes rarely). None when the file is missing,
+  unparseable, or older than 30 s -- a stale status reads
+  "unknown", never a guessed state."""
+  now = time.time()
+  if now - _muse_status_cache["at"] < 1.0:
+    return _muse_status_cache["data"]
+  data = None
+  try:
+    if now - os.path.getmtime(MUSE_STATUS_JSON) < 30:
+      with open(MUSE_STATUS_JSON) as f:
+        parsed = json.load(f)
+      if isinstance(parsed, dict):
+        data = parsed
+  except (OSError, ValueError):
+    data = None
+  _muse_status_cache["at"] = now
+  _muse_status_cache["data"] = data
+  return data
+
+
+class MuseBtDeviceBigButton(BigButton):
+  # Picker for the Bluetooth audio device Muse audio routes to:
+  # cycles "auto" (any ready paired device) and each paired
+  # device, writing the supervisor gate's pin file. A pinned
+  # device that is not ready fails the gate closed -- Muse gets
+  # silence, never the comma's hardware (Erik's routing rule).
+  def __init__(self):
+    super().__init__(tr("bluetooth device"), "")
+    self.refresh()
+
+  def refresh(self):
+    pin = _muse_bt_pin()
+    if pin and not _BDADDR_RE.match(pin):
+      self.set_value("invalid pin")
+    else:
+      self.set_value(pin if pin else "auto (any paired)")
+
+  def _handle_mouse_release(self, mouse_pos: MousePos):
+    super()._handle_mouse_release(mouse_pos)
+    paired = _muse_paired_devices()
+    if paired is None:
+      return  # enumeration failed; leave the pin exactly as it is
+    options = [""] + paired
+    cur = _muse_bt_pin()
+    idx = options.index(cur) if cur in options else 0
+    nxt = options[(idx + 1) % len(options)]
+    try:
+      os.makedirs(os.path.dirname(MUSE_BT_DEVICE_TXT), exist_ok=True)
+      if nxt:
+        tmp = MUSE_BT_DEVICE_TXT + ".tmp"
+        with open(tmp, "w") as f:
+          f.write(nxt + "\n")
+        os.replace(tmp, MUSE_BT_DEVICE_TXT)
+      else:
+        os.unlink(MUSE_BT_DEVICE_TXT)
+    except OSError:
+      pass
+    self.refresh()
+
+
+class MuseStatusBigButton(BigButton):
+  # Read-only status line (Erik's confirmed Muse section spec):
+  # kind is "pairing" (the gadget's pairing.json exists -- its
+  # CONTENTS hold tokens and are never read here), "listener"
+  # (armed or not), or "bt" (the connected Bluetooth audio
+  # device, or the no-device silence state). Live state comes
+  # from the status file musegadgetwakewordd publishes; a stale
+  # or missing file reads "unknown", never a guessed state.
+  def __init__(self, kind: str):
+    self._kind = kind
+    label = {"pairing": tr("gadget pairing"), "listener": tr("listener"), "bt": tr("bt audio")}[kind]
+    super().__init__(label, "")
+    self.set_enabled(False)
+    self.refresh()
+
+  def refresh(self):
+    if self._kind == "pairing":
+      self.set_value("paired" if os.path.exists(MUSE_PAIRING_JSON) else "not paired")
+      return
+    status = _muse_status()
+    if status is None:
+      self.set_value("unknown")
+      return
+    if self._kind == "listener":
+      self.set_value("armed" if status.get("listener_running") else "off")
+    else:
+      if not status.get("bt_mode"):
+        self.set_value("off")
+      elif status.get("bt_device"):
+        self.set_value(status["bt_device"])
+      else:
+        self.set_value("no device - silent")
 
 
 class SunnylinkLayoutMici(NavScroller):
@@ -252,6 +402,10 @@ class SunnylinkLayoutMici(NavScroller):
                                            initial_state=bool(ui_state.params.get("MuseGadgetBtAudioEnabled")),
                                            toggle_callback=self._muse_bt_audio_toggle_callback)
     self._muse_wake_sensitivity_btn = MuseWakeSensitivityBigButton()
+    self._muse_bt_device_btn = MuseBtDeviceBigButton()
+    self._muse_pairing_status = MuseStatusBigButton("pairing")
+    self._muse_listener_status = MuseStatusBigButton("listener")
+    self._muse_bt_status = MuseStatusBigButton("bt")
 
     self._scroller.add_widgets([
       self._sunnylink_info,
@@ -263,6 +417,10 @@ class SunnylinkLayoutMici(NavScroller):
       self._muse_wake_toggle,
       self._muse_bt_audio_toggle,
       self._muse_wake_sensitivity_btn,
+      self._muse_bt_device_btn,
+      self._muse_pairing_status,
+      self._muse_listener_status,
+      self._muse_bt_status,
       self._sunnylink_sponsor_button,
       self._sunnylink_pair_button,
       self._backup_btn,
@@ -290,6 +448,10 @@ class SunnylinkLayoutMici(NavScroller):
     self._muse_wake_toggle.set_checked(bool(ui_state.params.get("MuseGadgetWakeWordEnabled")))
     self._muse_bt_audio_toggle.set_checked(bool(ui_state.params.get("MuseGadgetBtAudioEnabled")))
     self._muse_wake_sensitivity_btn.refresh()
+    self._muse_bt_device_btn.refresh()
+    self._muse_pairing_status.refresh()
+    self._muse_listener_status.refresh()
+    self._muse_bt_status.refresh()
     self.handle_backup_restore_progress()
 
     self._sunnylink_info.device_id_text.set_text(ui_state.params.get("SunnylinkDongleId") or UNREGISTERED_SUNNYLINK_DONGLE_ID)

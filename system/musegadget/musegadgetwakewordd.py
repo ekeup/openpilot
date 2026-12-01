@@ -567,7 +567,7 @@ def _stop_child(child, stop: dict) -> None:
     child.wait()
 
 
-def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
+def run_child(env: dict, stop: dict, bt_addr: str | None = None, status_cb=None) -> tuple:
   """Run one voice client and supervise it. Returns (returncode,
   reason): reason is "exit" for a natural exit, or the Bluetooth
   supervision outcome -- "device-lost", "mode-flip", "snd-fault",
@@ -659,6 +659,13 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
       regate_thread.start()
     try:
       while child.poll() is None:
+        if status_cb is not None:
+          # Heartbeat for the menu's status lines: without it the
+          # status file goes stale 30 s into a healthy listening
+          # session and the panel reads "unknown" for hours. The
+          # publisher throttles (change or 10 s), so calling it
+          # every tick is cheap.
+          status_cb()
         if stop["requested"]:
           _stop_child(child, stop)
           break
@@ -777,11 +784,55 @@ def _flap_latch_wait(stop: dict, bt: bool) -> None:
     sleep_or_stop(BT_DEVICE_POLL_S, stop)
 
 
+STATUS_JSON = os.path.join(WW_DIR, "status.json")
+
+
+def _publish_status(state: dict, cache: dict) -> None:
+  """Publish the Muse status the sunnylink menu displays
+  (read-only status lines: listener armed, Bluetooth device).
+  Written atomically, throttled to real changes or a 10 s
+  heartbeat, and wrapped so a status failure can never disturb
+  supervision. Carries no secrets: booleans, the pinned/ready
+  Bluetooth address, and gate reason strings only."""
+  now = time.monotonic()
+  snapshot = dict(state)
+  if snapshot == cache.get("snapshot") and now - cache.get("at", 0) < 10:
+    return
+  try:
+    os.makedirs(WW_DIR, exist_ok=True)
+    tmp = STATUS_JSON + ".tmp"
+    with open(tmp, "w") as f:
+      json.dump(snapshot, f)
+    os.replace(tmp, STATUS_JSON)
+    cache["snapshot"] = snapshot
+    cache["at"] = now
+  except OSError:
+    pass
+
+
+def _status_state(bt: bool | None, bt_addr: str | None, bt_problem: str | None, listener_running: bool) -> dict:
+  def _param(name: str) -> bool:
+    try:
+      return Params().get_bool(name)
+    except Exception:  # noqa: BLE001
+      return False
+
+  return {
+    "gadget_enabled": _param("MuseGadgetEnabled"),
+    "wake_enabled": _param("MuseGadgetWakeWordEnabled"),
+    "bt_mode": bool(bt),
+    "bt_device": bt_addr,
+    "bt_problem": bt_problem,
+    "listener_running": listener_running,
+  }
+
+
 def main() -> None:
   env = gadget_env()
   env["MUSE_WAKEWORD_LIBRARY"] = WW_LIBRARY
 
   stop = {"requested": False}
+  status_cache: dict = {}
 
   def _request_stop(signum, frame):
     stop["requested"] = True
@@ -803,6 +854,7 @@ def main() -> None:
         if problem != last_problem:
           cloudlog.warning("musegadgetwakewordd: waiting: %s", problem)
           last_problem = problem
+        _publish_status(_status_state(bool(read_bt_mode()), None, problem, False), status_cache)
         sleep_or_stop(POLL_S, stop)
         continue
 
@@ -812,6 +864,7 @@ def main() -> None:
         if problem != last_problem:
           cloudlog.warning("musegadgetwakewordd: waiting: %s", problem)
           last_problem = problem
+        _publish_status(_status_state(False, None, problem, False), status_cache)
         sleep_or_stop(POLL_S, stop)
         continue
       bt_addr = None
@@ -821,6 +874,7 @@ def main() -> None:
           if problem != last_problem:
             cloudlog.warning("musegadgetwakewordd: waiting: %s", problem)
             last_problem = problem
+          _publish_status(_status_state(True, None, problem, False), status_cache)
           sleep_or_stop(wait_s, stop)
           continue
       last_problem = None
@@ -844,7 +898,14 @@ def main() -> None:
       cloudlog.info("musegadgetwakewordd: starting wake-word listening (sensitivity %s, bluetooth audio %s); client log at %s",
                     child_env["MUSEGADGET_WAKE_SENSITIVITY"], "on" if bt else "off", CHILD_LOG)
       started = time.monotonic()
-      rc, reason = run_child(child_env, stop, bt_addr)
+      _publish_status(_status_state(bt, bt_addr, None, True), status_cache)
+      rc, reason = run_child(child_env, stop, bt_addr,
+                             status_cb=lambda: _publish_status(_status_state(bt, bt_addr, None, True), status_cache))
+      # No address here: an exited child has no connected device,
+      # and showing the launch-time address until the gate next
+      # publishes would contradict the no-device silence rule on
+      # the menu's status line.
+      _publish_status(_status_state(bt, None, None, False), status_cache)
       if stop["requested"]:
         break
       ran = time.monotonic() - started
