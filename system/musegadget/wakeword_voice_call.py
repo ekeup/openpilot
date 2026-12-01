@@ -54,13 +54,25 @@ def _proc_starttime(pid: int) -> int | None:
 def _lifeline() -> None:
   pid_raw = os.environ.get("MUSEGADGET_SUPERVISOR_PID", "")
   start_raw = os.environ.get("MUSEGADGET_SUPERVISOR_STARTTIME", "")
+  bt = os.environ.get("MUSEGADGET_BT_AUDIO") == "1"
   if not pid_raw.isdigit() or not start_raw.isdigit():
+    if bt:
+      # In Bluetooth mode PDEATHSIG died at the setuid sudo exec,
+      # so this lifeline is a load-bearing guarantee, not a
+      # nicety: a client that cannot watch its supervisor must
+      # not run at all.
+      print("wakeword_voice_call: refusing to start: no supervisor lifeline values in the environment",
+            file=sys.stderr)
+      sys.exit(71)
     return
   pid, starttime = int(pid_raw), int(start_raw)
   if _proc_starttime(pid) != starttime:
-    return  # already gone or recycled before we started; the
-    # supervisor's own gates will sort it out -- do not exit a
-    # healthy launch over a stale env value.
+    if bt:
+      print("wakeword_voice_call: refusing to start: the supervisor is already gone or recycled",
+            file=sys.stderr)
+      sys.exit(71)
+    return  # non-Bluetooth: PDEATHSIG still guards this launch;
+    # do not exit a healthy one over a stale env value.
 
   def _watch() -> None:
     while True:
@@ -83,6 +95,15 @@ def _bt_audio_problem() -> str | None:
     return f"/dev/snd is not listable inside the guard: {e}"
   if entries:
     return f"/dev/snd is not empty inside the guard: {entries}"
+  if os.geteuid() == 0:
+    return "running as root inside the guard; the privilege drop did not happen"
+  try:
+    with open("/proc/self/status") as f:
+      for line in f:
+        if line.startswith("NoNewPrivs:") and line.split()[1] != "1":
+          return "NoNewPrivs is not set inside the guard"
+  except OSError as e:
+    return f"cannot verify NoNewPrivs inside the guard: {e}"
   return None
 
 

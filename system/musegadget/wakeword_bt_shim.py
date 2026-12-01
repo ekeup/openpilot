@@ -9,26 +9,34 @@ silently orphan the voice client if the supervisor were SIGKILLed.
 
 So in Bluetooth mode the supervisor launches THIS shim as its
 child instead. The shim is an ordinary comma process: PDEATHSIG
-survives its exec, set here to SIGTERM so the shim can act on it.
-The shim runs the root guard launcher through sudo, feeding it the
-child environment (JSON on stdin, passed through untouched), and:
+survives its exec, set to SIGTERM so the shim can act on it. The
+shim runs the root guard launcher through sudo (explicit
+interpreter: /usr/bin/python3 -I -B), feeding it the child
+environment (JSON on stdin, passed through untouched).
 
-- forwards SIGINT/SIGTERM to the sudo child (the supervisor's stop
-  walk also signals the whole process group, which reaches the
-  client directly -- forwarding covers the supervisor-death path,
-  where only the shim is signalled);
-- propagates the child's exit status faithfully, re-raising a
-  signal on itself when the child died by one, so the supervisor's
-  poll sees the same result a direct launch would give;
-- is the process the supervisor's pidfile names in Bluetooth mode.
-  The client itself is one level deeper (sudo -> launcher, which
-  execs into the client); its pid is in bt-client.pid, written by
-  the launcher.
+Signal design, after the diff review found the first draft's
+forwarding was a no-op (comma cannot signal the root-owned sudo
+process -- EPERM -- so "forward to sudo" silently did nothing):
+
+- The supervisor's stop walk signals the whole process group,
+  which reaches the client directly. The shim forwards nothing
+  on that path (a relayed SIGINT would double-deliver).
+- On SIGTERM -- which is what PDEATHSIG delivers when the
+  supervisor dies -- the shim kills the CLIENT directly: the
+  client is comma-owned after the guard launcher's privilege
+  drop, so the signal is permitted. It reads the client pid from
+  bt-client.pid (cmdline-verified), sends SIGTERM, escalates to
+  SIGKILL after 3 s, and exits without waiting on sudo (the root
+  launcher phase is bounded by its own alarm; sudo exits when
+  its command dies).
+- Exit statuses otherwise propagate faithfully: the shim returns
+  sudo's exit code, and re-raises a signal on itself when the
+  child died by one, so the supervisor's poll sees what a direct
+  launch would have produced.
 
 A second, independent lifeline lives in the client itself: the
-trampoline watches the supervisor's pid/starttime and exits if the
-supervisor vanishes, so even a shim failure cannot leave a
-listener running unsupervised.
+trampoline watches the supervisor's pid/starttime and exits if
+the supervisor vanishes.
 """
 import os
 import signal
@@ -37,7 +45,41 @@ import sys
 import time
 
 GUARD_LAUNCHER = "/data/musegadget-root/snd_guard_launch.py"
+CLIENT_PIDFILE = "/data/musegadget/wakeword/bt-client.pid"
 MAX_ENV_BYTES = 65536
+
+
+def _client_pid() -> int | None:
+  try:
+    with open(CLIENT_PIDFILE) as f:
+      pid = int(f.read().strip())
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+      if "wakeword_voice_call" not in f.read().decode("utf-8", "replace"):
+        return None
+    return pid
+  except (OSError, ValueError):
+    return None
+
+
+def _kill_client() -> None:
+  pid = _client_pid()
+  if pid is None:
+    return
+  try:
+    os.kill(pid, signal.SIGTERM)
+  except (ProcessLookupError, PermissionError):
+    return
+  deadline = time.monotonic() + 3
+  while time.monotonic() < deadline:
+    try:
+      os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+      return
+    time.sleep(0.1)
+  try:
+    os.kill(pid, signal.SIGKILL)
+  except (ProcessLookupError, PermissionError):
+    pass
 
 
 def main() -> int:
@@ -46,16 +88,14 @@ def main() -> int:
     print("wakeword_bt_shim: environment payload too large", file=sys.stderr)
     return 70
 
-  child = subprocess.Popen(["sudo", "-n", GUARD_LAUNCHER], stdin=subprocess.PIPE)
+  child = subprocess.Popen(["sudo", "-n", "/usr/bin/python3", "-I", "-B", GUARD_LAUNCHER],
+                           stdin=subprocess.PIPE)
 
-  def _forward(signum, frame):
-    try:
-      child.send_signal(signum)
-    except (ProcessLookupError, OSError):
-      pass
+  def _on_sigterm(signum, frame):
+    _kill_client()
+    os._exit(1)
 
-  signal.signal(signal.SIGTERM, _forward)
-  signal.signal(signal.SIGINT, _forward)
+  signal.signal(signal.SIGTERM, _on_sigterm)
 
   try:
     child.stdin.write(payload)

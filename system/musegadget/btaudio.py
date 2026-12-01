@@ -78,13 +78,16 @@ _APLAY_DEV_RE = re.compile(r"^bluealsa:DEV=([0-9A-Fa-f:]{17}),PROFILE=(\w+),")
 _APLAY_DIR_RE = re.compile(r"^\s*(?:playback|capture),.*?\b(\d+)\s*Hz\b")
 
 
-def _run(argv: list, timeout: float = 15.0) -> tuple:
-  """(returncode, combined output). returncode is None on timeout
-  or launch failure."""
+def _run(argv: list, timeout: float = 15.0, combine: bool = True) -> tuple:
+  """(returncode, output). Output is stdout+stderr unless
+  combine=False (stdout only -- for reads whose bytes are hashed
+  or parsed as file content). returncode is None on timeout or
+  launch failure. PATH is pinned: this file runs as root, and its
+  subprocesses must not resolve through a caller's PATH."""
+  env = {**os.environ, "LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
   try:
-    out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                         env={**os.environ, "LC_ALL": "C"})
-    return out.returncode, (out.stdout or "") + (out.stderr or "")
+    out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+    return out.returncode, (out.stdout or "") + ((out.stderr or "") if combine else "")
   except (OSError, subprocess.TimeoutExpired) as e:
     return None, str(e)
 
@@ -109,7 +112,7 @@ def generate_alsa_config(dev_addr: str) -> str:
   PCM, the bluealsa hands-free device at a pinned address. No
   system config is included, so hardware names (hw, plughw,
   front, dmix, ...) simply do not exist for this process."""
-  if not BDADDR_RE.match(dev_addr or ""):
+  if not BDADDR_RE.fullmatch(dev_addr or ""):
     raise ValueError(f"not a Bluetooth address: {dev_addr!r}")
   return (
     "# Muse Gadget Bluetooth audio -- generated per launch by\n"
@@ -141,6 +144,8 @@ def write_alsa_config(dev_addr: str, launch_id: str) -> str:
   change, so a shared path could change a running child's next
   open). Raises on any failure -- a failed generation must fault
   the launch, never fall back to a stale config."""
+  if not re.fullmatch(r"[A-Za-z0-9_.-]+", launch_id):
+    raise ValueError(f"bad launch id: {launch_id!r}")
   text = generate_alsa_config(dev_addr)
   data = text.encode()
   os.makedirs(BT_DIR, exist_ok=True)
@@ -155,7 +160,8 @@ def write_alsa_config(dev_addr: str, launch_id: str) -> str:
       raise OSError("generated ALSA config failed read-back verification")
   os.replace(tmp, final)
   for name in os.listdir(BT_DIR):
-    if name.startswith("alsa-bt-") and name.endswith(".conf") and os.path.join(BT_DIR, name) != final:
+    if name.startswith("alsa-bt-") and (name.endswith(".conf") or name.endswith(".conf.tmp")) \
+        and os.path.join(BT_DIR, name) != final:
       try:
         os.unlink(os.path.join(BT_DIR, name))
       except OSError:
@@ -303,11 +309,13 @@ def root_artifacts_problem(tree_musegadget_dir: str) -> str | None:
 # Root apply (--apply). Everything below runs as root, from the
 # root-owned copy of this file, via apply_bt_audio.sh.
 
-def _gen_main_conf(stock: str) -> str:
+def _gen_main_conf(stock: str, full: bool = True) -> str:
   """stock /etc/bluetooth/main.conf text plus this build's needs:
   [General] Class (phone presentation) and Name, [GATT]
   ExchangeMTU (the base install's cap; regenerated here so one
-  file carries the whole Bluetooth presentation)."""
+  file carries the whole Bluetooth presentation). With
+  full=False, only the base install's ExchangeMTU cap is applied
+  -- that is the --revert target state."""
   lines = stock.splitlines()
 
   def set_key(section: str, key: str, value: str) -> None:
@@ -321,7 +329,10 @@ def _gen_main_conf(stock: str) -> str:
         if current == section and section_at is None:
           section_at = i
         continue
-      if current == section and stripped.startswith(key) and "=" in stripped:
+      # Exact key match: a prefix test would let "Name" match
+      # "NameResolving" and "Class" match "ClassicBondedOnly",
+      # both real [General] keys in a full BlueZ main.conf.
+      if current == section and "=" in stripped and stripped.split("=", 1)[0].strip() == key:
         key_at = i
     if key_at is not None:
       lines[key_at] = f"{key} = {value}"
@@ -330,8 +341,9 @@ def _gen_main_conf(stock: str) -> str:
     else:
       lines.extend([f"[{section}]", f"{key} = {value}"])
 
-  set_key("General", "Class", ADAPTER_CLASS)
-  set_key("General", "Name", ADAPTER_NAME)
+  if full:
+    set_key("General", "Class", ADAPTER_CLASS)
+    set_key("General", "Name", ADAPTER_NAME)
   set_key("GATT", "ExchangeMTU", EXCHANGE_MTU)
   return "\n".join(lines) + "\n"
 
@@ -346,8 +358,14 @@ def _read_stock_main_conf() -> str | None:
     "i=$((i+1)); [ $i -ge 8 ] && break; done; "
     "cat /etc/bluetooth/main.conf"
   )
-  rc, out = _run(["unshare", "--mount", "--propagation", "private", "sh", "-c", script], timeout=15)
-  if rc != 0 or "ExchangeMTU" in out or len(out) < 10:
+  rc, out = _run(["unshare", "--mount", "--propagation", "private", "sh", "-c", script],
+                 timeout=15, combine=False)
+  # An uncommented ExchangeMTU in what we read means a bind layer
+  # survived the unwind (or the stock file grew one of its own):
+  # either way this is not the stock text, and laundering it into
+  # "stock" is how stale layers persist. Fail closed. A commented
+  # sample line (#ExchangeMTU in BlueZ's reference config) is fine.
+  if rc != 0 or re.search(r"^\s*ExchangeMTU\s*=", out, re.M) or len(out) < 10:
     return None
   return out
 
@@ -362,6 +380,8 @@ def _derive_bluealsa_execstart() -> str | None:
         line = line.strip()
         if line.startswith("ExecStart=") and line[len("ExecStart="):].strip():
           value = line[len("ExecStart="):].strip()
+          if value.endswith("\\"):
+            return None  # line continuation: not safe to append to
           if "hfp-ag" in value:
             return value
           return value + " -p hfp-ag"
@@ -468,12 +488,21 @@ def _run_apply_locked(log) -> str | None:
     dropin_changed = True
   if dropin_changed:
     os.makedirs(DROPIN_DIR, exist_ok=True)
-    with open(DROPIN_PATH, "w") as f:
+    tmp = DROPIN_PATH + ".tmp"
+    with open(tmp, "w") as f:
       f.write(dropin)
+    os.replace(tmp, DROPIN_PATH)
+    log("btaudio apply: bluealsa drop-in updated (hfp-ag enabled)")
+  # Reload whenever the bytes changed OR systemd still wants one:
+  # a run killed between the write and the reload must not leave
+  # the drop-in permanently unloaded (the byte compare alone
+  # would call it done and verify against the old unit forever).
+  rc, out = _run(["systemctl", "show", "bluealsa.service", "-p", "NeedDaemonReload"], timeout=10)
+  if dropin_changed or (rc == 0 and "NeedDaemonReload=yes" in out):
     rc, out = _run(["systemctl", "daemon-reload"], timeout=30)
     if rc != 0:
       return f"systemctl daemon-reload failed: {out.strip()[-200:]}"
-    log("btaudio apply: bluealsa drop-in updated (hfp-ag enabled)")
+    dropin_changed = True
 
   # Decide whether bluetoothd must restart: the mounted config
   # differs from the generated file, or the stamp does not prove
@@ -545,7 +574,69 @@ def _run_apply_locked(log) -> str | None:
   return None
 
 
+def run_revert(log=print) -> str | None:
+  """Undo the apply, restoring the base install's Bluetooth
+  state: drop-in removed, and /etc/bluetooth/main.conf bound to
+  the base-style config (stock + ExchangeMTU cap only -- exactly
+  what setup_musegadget.sh leaves). Unmounting the whole stack
+  and re-binding the base file once is deliberate: the stack's
+  layers all bind the same generated file, so they cannot be
+  told apart, and popping only ours is not possible. Root only;
+  returns a problem string or None."""
+  if os.geteuid() != 0:
+    return "revert must run as root"
+  os.makedirs(os.path.dirname(RUN_LOCK), exist_ok=True)
+  lock_fd = os.open(RUN_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+  try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+      os.unlink(DROPIN_PATH)
+    except OSError:
+      pass
+    rc, out = _run(["systemctl", "daemon-reload"], timeout=30)
+    if rc != 0:
+      return f"systemctl daemon-reload failed: {out.strip()[-200:]}"
+    for _ in range(8):
+      rc, _ = _run(["umount", ETC_MAIN_CONF], timeout=15)
+      if rc != 0:
+        break
+    stock = _read_stock_main_conf()
+    if stock is None:
+      return "could not read the stock main.conf after unmounting; rebooting also restores stock"
+    base = _gen_main_conf(stock, full=False)
+    tmp = ROOT_MAIN_CONF + ".tmp"
+    with open(tmp, "w") as f:
+      f.write(base)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, ROOT_MAIN_CONF)
+    rc, out = _run(["mount", "--bind", ROOT_MAIN_CONF, ETC_MAIN_CONF], timeout=15)
+    if rc != 0:
+      return f"re-bind of the base config failed: {out.strip()[-200:]}"
+    rc, out = _run(["systemctl", "restart", "bluetooth.service"], timeout=60)
+    if rc != 0:
+      return f"bluetooth.service restart failed: {out.strip()[-200:]}"
+    if not _ensure_adapter_powered():
+      return "adapter did not power on after revert"
+    rc, out = _run(["systemctl", "restart", "bluealsa.service"], timeout=60)
+    if rc != 0:
+      return f"bluealsa.service restart failed: {out.strip()[-200:]}"
+    try:
+      os.unlink(RUN_STAMP)
+    except OSError:
+      pass
+    log("btaudio revert: base bluetooth presentation restored (stock + ExchangeMTU cap, stock bluealsa)")
+    return None
+  finally:
+    os.close(lock_fd)
+
+
 def main() -> int:
+  if "--revert" in sys.argv:
+    problem = run_revert()
+    if problem is not None:
+      print(f"btaudio revert: {problem}", file=sys.stderr)
+      return 1
+    return 0
   if "--apply" in sys.argv:
     problem = run_apply()
     if problem is not None:

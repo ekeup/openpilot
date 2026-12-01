@@ -49,15 +49,13 @@ die() { printf 'setup_musegadget_btaudio: %s\n' "$*" >&2; exit 1; }
 if [ "${1:-}" = "--revert" ]; then
   [ "$(id -u)" = "0" ] || die "--revert must run as root"
   say "reverting the bluetooth audio system changes (root copies and params are untouched)"
-  i=0
-  while umount /etc/bluetooth/main.conf 2>/dev/null; do
-    i=$((i+1)); [ $i -ge 8 ] && break
-  done
-  rm -f /run/systemd/system/bluealsa.service.d/10-musegadget.conf /run/musegadget-btaudio.stamp
-  systemctl daemon-reload
-  systemctl restart bluetooth.service || true
-  systemctl restart bluealsa.service || true
-  say "reverted: stock bluetooth presentation restored (the generated config remains at $RROOT/bluetooth-main.conf, unmounted)"
+  # btaudio's revert restores the BASE install's state exactly:
+  # drop-in removed, and main.conf bound once to the base-style
+  # config (stock + ExchangeMTU cap) the base setup leaves.
+  revert_py="$RROOT/btaudio.py"
+  [ -f "$revert_py" ] || revert_py="$HERE/btaudio.py"
+  "$PYTHON" -I -B "$revert_py" --revert || die "revert failed; see the messages above (a reboot also restores stock)"
+  say "reverted: base bluetooth presentation restored"
   exit 0
 fi
 
@@ -110,7 +108,7 @@ say "applying the bluetooth audio system configuration"
 # The guard selftest is only meaningful if this namespace can see
 # the real sound devices.
 [ -n "$(ls /dev/snd 2>/dev/null)" ] || die "cannot verify the guard: /dev/snd is empty in this namespace"
-"$RROOT/snd_guard_launch.py" --selftest </dev/null || die "guard launcher selftest failed"
+"$PYTHON" -I -B "$RROOT/snd_guard_launch.py" --selftest </dev/null || die "guard launcher selftest failed"
 
 verify_out="$("$PYTHON" -I -B "$RROOT/btaudio.py" --verify || true)"
 say "$verify_out"

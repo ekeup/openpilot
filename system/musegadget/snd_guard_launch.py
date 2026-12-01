@@ -1,5 +1,11 @@
-#!/usr/bin/python3 -I -B
+#!/usr/bin/python3
 """Guard launcher for the Bluetooth-mode Muse Gadget voice client.
+
+Callers always invoke this through an explicit interpreter
+(/usr/bin/python3 -I -B <path>): a shebang cannot carry the -I -B
+flags (the kernel passes everything after the interpreter path as
+one argument), and the isolation is worth having -- no caller
+environment or script directory influences the root phase.
 
 Run as root (via sudo, from the root-owned copy of this file under
 /data/musegadget-root) by the wake-word supervisor for each voice
@@ -62,6 +68,12 @@ MS_PRIVATE = 262144
 PR_SET_NO_NEW_PRIVS = 38
 
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+_libc.mount.restype = ctypes.c_int
+_libc.unshare.argtypes = [ctypes.c_int]
+_libc.unshare.restype = ctypes.c_int
+_libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+_libc.prctl.restype = ctypes.c_int
 
 
 def _fail(code: int, message: str) -> int:
@@ -162,7 +174,7 @@ def _selftest() -> int:
     return _fail(72, str(e))
   try:
     _drop_privileges()
-  except OSError as e:
+  except (OSError, KeyError) as e:
     return _fail(73, str(e))
   try:
     if os.listdir("/dev/snd") != []:
@@ -202,12 +214,15 @@ def main() -> int:
     return _fail(74, str(e))
   try:
     _drop_privileges()
-  except OSError as e:
+  except (OSError, KeyError) as e:
     return _fail(73, str(e))
-  os.chdir(WAKE_DIR)
-  os.umask(0o022)
-  signal.alarm(0)
-  os.execve(WAKE_PYTHON, [WAKE_PYTHON, TRAMPOLINE], env)
+  try:
+    os.chdir(WAKE_DIR)
+    os.umask(0o022)
+    signal.alarm(0)
+    os.execve(WAKE_PYTHON, [WAKE_PYTHON, TRAMPOLINE], env)
+  except OSError as e:
+    return _fail(70, f"exec failed: {e}")
   return _fail(70, "execve returned")  # unreachable
 
 
