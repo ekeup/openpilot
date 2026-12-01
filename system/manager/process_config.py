@@ -74,6 +74,9 @@ def use_copyparty(started, params, CP: car.CarParams) -> bool:
 def use_musegadget(started, params, CP: car.CarParams) -> bool:
   return bool(params.get_bool("MuseGadgetEnabled"))
 
+def use_musegadget_wakeword(started, params, CP: car.CarParams) -> bool:
+  return bool(params.get_bool("MuseGadgetEnabled")) and bool(params.get_bool("MuseGadgetWakeWordEnabled"))
+
 def sunnylink_ready_shim(started, params, CP: car.CarParams) -> bool:
   """Shim for sunnylink_ready to match the process manager signature."""
   return sunnylink_ready(params)
@@ -168,6 +171,9 @@ procs = [
   DaemonProcess("manage_sunnylinkd", "sunnypilot.sunnylink.athena.manage_sunnylinkd", "SunnylinkdPid"),
   PythonProcess("sunnylink_registration_manager", "sunnypilot.sunnylink.registration_manager", sunnylink_need_register_shim),
   PythonProcess("musegadgetd", "system.musegadget.musegadgetd", use_musegadget, restart_if_crash=True),
+  # Wake word is offroad-only for now: micd and soundd hold the car's single
+  # capture/playback devices while driving, and sharing them is untested.
+  PythonProcess("musegadgetwakewordd", "system.musegadget.musegadgetwakewordd", and_(use_musegadget_wakeword, only_offroad), restart_if_crash=True),
   PythonProcess("statsd_sp", "sunnypilot.sunnylink.statsd", and_(always_run, sunnylink_ready_shim)),
 ]
 

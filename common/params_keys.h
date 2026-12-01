@@ -227,6 +227,14 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // Muse Gadgets Linux SDK service anchored at /data/musegadget.
     {"MuseGadgetEnabled", {PERSISTENT, BOOL, "0"}},
 
+    // Muse Gadget wake word: gates the musegadgetwakewordd manager
+    // process (with MuseGadgetEnabled), which listens locally for
+    // "Hey Muse" and starts an SDK voice call on detection. Listening
+    // is off unless this is set; MuseGadgetWakeSensitivity picks the
+    // detector preset (low, default or high).
+    {"MuseGadgetWakeWordEnabled", {PERSISTENT, BOOL, "0"}},
+    {"MuseGadgetWakeSensitivity", {PERSISTENT, STRING, "default"}},
+
     // Backup Manager params
     {"BackupManager_CreateBackup", {PERSISTENT, BOOL}},
     {"BackupManager_RestoreVersion", {PERSISTENT, STRING}},
