@@ -113,7 +113,44 @@ def startup_problem(env: dict) -> str | None:
   return None
 
 
+def _maybe_apply_bt_audio() -> None:
+  """Best-effort Bluetooth audio apply (phone-class presentation
+  + bluealsa hfp-ag), once at this service's start, when
+  MuseGadgetBtAudioEnabled is set. Never gates the service: the
+  wake supervisor verifies the result itself before launching and
+  retries the apply from its own gate. Skipped while a guarded
+  wake client is alive -- the apply may restart bluetoothd, which
+  would drop the client's hands-free link mid-listen."""
+  try:
+    from openpilot.common.params import Params
+    raw = Params().get("MuseGadgetBtAudioEnabled")
+    if isinstance(raw, bytes):
+      raw = raw.decode("utf-8", "replace")
+    if not (isinstance(raw, str) and raw.strip() == "1"):
+      return
+    from openpilot.system.musegadget import btaudio
+    client_pidfile = os.path.join(MUSEGADGET_ROOT, "wakeword", "bt-client.pid")
+    try:
+      with open(client_pidfile) as f:
+        pid = int(f.read().strip())
+      with open(f"/proc/{pid}/cmdline", "rb") as f:
+        if "wakeword_voice_call" in f.read().decode("utf-8", "replace"):
+          cloudlog.info("musegadgetd: bluetooth audio apply skipped; a guarded voice client is running")
+          return
+    except (OSError, ValueError):
+      pass
+    out = subprocess.run(["sudo", "-n", btaudio.ROOT_APPLY], capture_output=True, text=True, timeout=180)
+    for line in (out.stdout + out.stderr).strip().splitlines():
+      if line.strip():
+        cloudlog.info("musegadgetd: %s", line.strip())
+    if out.returncode != 0:
+      cloudlog.warning("musegadgetd: bluetooth audio apply failed rc=%s; the wake supervisor will retry", out.returncode)
+  except Exception:
+    cloudlog.exception("musegadgetd: bluetooth audio apply attempt failed; continuing")
+
+
 def main() -> None:
+  _maybe_apply_bt_audio()
   env = gadget_env()
   last_problem = None
   while (problem := startup_problem(env)) is not None:

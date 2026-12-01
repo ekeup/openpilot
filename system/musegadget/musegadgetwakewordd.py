@@ -66,6 +66,26 @@ that is where a PortAudio open failure shows up. The sensitivity
 param is read at each launch, so changing it takes effect at the
 next relaunch, not mid-listen.
 
+Bluetooth audio mode (MuseGadgetBtAudioEnabled) implements Erik's
+audio architecture: the comma's mic and speaker belong exclusively
+to comma processes, and the gadget may use ONLY Bluetooth audio
+devices -- required, not preferred. In this mode the child is
+launched through wakeword_bt_shim.py and the root guard launcher
+(snd_guard_launch.py), which bind-mounts an empty directory over
+/dev/snd in a private mount namespace and sets no-new-privs before
+dropping back to comma, so the client cannot reach the comma's
+sound hardware at all; its ALSA config (generated per launch by
+btaudio.py) names only the Bluetooth hands-free device. PDEATHSIG
+does not survive the setuid sudo in that chain, so two substitutes
+watch the supervisor instead: the shim (PDEATHSIG set to SIGTERM,
+which it forwards) and a lifeline thread in the client itself.
+Launches are gated on a Bluetooth hands-free device being
+connected with its codec selected; with no device the gadget
+simply has no audio and the supervisor waits. A running child is
+re-gated the same way, its file descriptors are scanned for sound
+hardware (major 116) as a tripwire, and toggling the param in
+either direction restarts the child under the new mode.
+
 This module is imported by the manager at every start, so imports
 stay minimal with no side effects; all work happens in main().
 """
@@ -74,12 +94,14 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
 
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.system.musegadget import btaudio
 from openpilot.system.musegadget.musegadgetd import MUSEGADGET_ROOT, gadget_env, startup_problem
 
 WW_VENV = os.path.join(MUSEGADGET_ROOT, "venv-wakeword")
@@ -89,14 +111,28 @@ WW_LIBRARY = os.path.join(WW_VENV, "lib", "musegadget", "libmuse_wakeword.so")
 PAIRING_FILE = os.path.join(MUSEGADGET_ROOT, "state", "pairing.json")
 WW_DIR = os.path.join(MUSEGADGET_ROOT, "wakeword")
 PIDFILE = os.path.join(WW_DIR, "child.pid")
+BT_CLIENT_PIDFILE = os.path.join(WW_DIR, "bt-client.pid")
 CHILD_LOG = os.path.join(WW_DIR, "voice-call.log")
-TRAMPOLINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wakeword_voice_call.py")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+TRAMPOLINE = os.path.join(_HERE, "wakeword_voice_call.py")
+BT_SHIM = os.path.join(_HERE, "wakeword_bt_shim.py")
 
 POLL_S = 30
 FAST_EXIT_S = 120
 MAX_BACKOFF_S = 300
 SENSITIVITIES = ("low", "default", "high")
 VM_ID_RE = re.compile(r"^[\w.-]+$")
+
+# Bluetooth-mode supervision intervals and latches.
+BT_DEVICE_POLL_S = 5
+REGATE_S = 5.0
+REGATE_FAILS = 3
+PARAM_CHECK_S = 2.0
+CLIENT_PID_TIMEOUT_S = 10.0
+FLAP_EXIT_S = 20.0
+FLAP_MAX = 4
+FLAP_LATCH_S = 1800
+SND_MAJOR = 116
 
 # Resolve the leased VM the way the SDK's own service does
 # (service.py: the default VM, else the first). Prints only the VM
@@ -128,6 +164,46 @@ def _set_pdeathsig() -> None:
   ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
   if os.getppid() == 1:
     os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _set_pdeathsig_term() -> None:
+  # Bluetooth mode: the Popen child is the shim, a plain comma
+  # process that execs no setuid binary itself, so PDEATHSIG
+  # survives -- but set it to SIGTERM, which the shim forwards to
+  # the guarded client before exiting, instead of SIGKILL, which
+  # would leave the client (one sudo deeper, its own PDEATHSIG
+  # cleared by the setuid exec) running unsupervised. The client's
+  # own lifeline thread is the second layer.
+  ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+  if os.getppid() == 1:
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _proc_starttime(pid: int) -> int | None:
+  try:
+    with open(f"/proc/{pid}/stat", "rb") as f:
+      data = f.read()
+  except OSError:
+    return None
+  rparen = data.rfind(b")")
+  if rparen < 0:
+    return None
+  fields = data[rparen + 2:].split()
+  try:
+    return int(fields[19])  # starttime is field 22; fields[0] is field 3
+  except (IndexError, ValueError):
+    return None
+
+
+def _param_bool(key: str) -> bool:
+  raw = Params().get(key)
+  if isinstance(raw, bytes):
+    raw = raw.decode("utf-8", "replace")
+  return isinstance(raw, str) and raw.strip() == "1"
+
+
+def bt_mode_enabled() -> bool:
+  return _param_bool("MuseGadgetBtAudioEnabled")
 
 
 def sleep_or_stop(seconds: float, stop: dict) -> None:
@@ -190,6 +266,33 @@ def sensitivity() -> str:
   return value
 
 
+def _cmdline(pid: int) -> str:
+  try:
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+      return f.read().decode("utf-8", "replace")
+  except OSError:
+    return ""
+
+
+def _ancestors(pid: int, limit: int = 8) -> list:
+  """The pid's ancestor chain (parent first), best effort."""
+  chain = []
+  current = pid
+  for _ in range(limit):
+    try:
+      with open(f"/proc/{current}/stat", "rb") as f:
+        data = f.read()
+      rparen = data.rfind(b")")
+      ppid = int(data[rparen + 2:].split()[1])
+    except (OSError, IndexError, ValueError):
+      break
+    if ppid <= 0:
+      break
+    chain.append(ppid)
+    current = ppid
+  return chain
+
+
 def reap_stale_child() -> None:
   """Kill a voice client left behind by a previous supervisor
   (its pid is in the pidfile) before it can hold the microphone
@@ -199,17 +302,30 @@ def reap_stale_child() -> None:
     with open(PIDFILE) as f:
       pid = int(f.read().strip())
   except (OSError, ValueError):
-    return
-  try:
-    with open(f"/proc/{pid}/cmdline", "rb") as f:
-      cmdline = f.read().decode("utf-8", "replace")
-    if "wakeword_voice_call" in cmdline:
-      os.killpg(pid, signal.SIGKILL)
-      cloudlog.warning("musegadgetwakewordd: killed stale voice client (pid %d) from a previous run", pid)
-  except (OSError, ProcessLookupError):
-    pass
+    pid = None
+  if pid is not None and "wakeword_voice_call" in _cmdline(pid):
+    _signal_group(pid, signal.SIGKILL)
+    cloudlog.warning("musegadgetwakewordd: killed stale voice client (pid %d) from a previous run", pid)
   try:
     os.unlink(PIDFILE)
+  except OSError:
+    pass
+  # Bluetooth mode: the guarded client's pid lives in its own
+  # pidfile (written by the root launcher). It is not a process
+  # group leader (the shim was), so kill it by pid.
+  try:
+    with open(BT_CLIENT_PIDFILE) as f:
+      pid = int(f.read().strip())
+  except (OSError, ValueError):
+    pid = None
+  if pid is not None and "wakeword_voice_call" in _cmdline(pid):
+    try:
+      os.kill(pid, signal.SIGKILL)
+      cloudlog.warning("musegadgetwakewordd: killed stale bluetooth-mode voice client (pid %d)", pid)
+    except (ProcessLookupError, PermissionError):
+      pass
+  try:
+    os.unlink(BT_CLIENT_PIDFILE)
   except OSError:
     pass
 
@@ -221,44 +337,257 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
     pass
 
 
-def run_child(env: dict, stop: dict) -> int:
-  """Run one voice client in its own process group and supervise
-  it. On a stop request, walk the group down (SIGINT, SIGTERM,
-  SIGKILL) inside the manager's stop budget."""
+def _read_bt_client_pid(shim_pid: int) -> int | None:
+  """The guarded client's pid from the launcher's pidfile,
+  verified: its cmdline is the voice client and its ancestor
+  chain reaches the shim the supervisor launched."""
+  try:
+    with open(BT_CLIENT_PIDFILE) as f:
+      pid = int(f.read().strip())
+  except (OSError, ValueError):
+    return None
+  if pid <= 0 or "wakeword_voice_call" not in _cmdline(pid):
+    return None
+  if shim_pid not in _ancestors(pid):
+    return None
+  return pid
+
+
+def _children_of(pid: int) -> list:
+  children = []
+  try:
+    tids = os.listdir(f"/proc/{pid}/task")
+  except OSError:
+    return children
+  for tid in tids:
+    try:
+      with open(f"/proc/{pid}/task/{tid}/children") as f:
+        children.extend(int(x) for x in f.read().split())
+    except (OSError, ValueError):
+      continue
+  return children
+
+
+def _scan_tree_for_snd(root_pid: int) -> tuple:
+  """Tripwire: (hit, fault). Walks the client's descendant tree
+  and stats every fd; a character device with the ALSA major
+  (116) is a hit. The guard makes hits impossible by
+  construction -- this catches a construction failure loudly
+  instead of silently sharing the codec. A vanished process is
+  skipped; an unreadable fd directory is a fault, never a pass:
+  a scan that cannot see must not report clean."""
+  seen = set()
+  queue = [root_pid]
+  while queue:
+    pid = queue.pop()
+    if pid in seen:
+      continue
+    seen.add(pid)
+    queue.extend(_children_of(pid))
+    try:
+      fds = os.listdir(f"/proc/{pid}/fd")
+    except FileNotFoundError:
+      continue
+    except PermissionError:
+      return False, f"fd directory of pid {pid} is not readable"
+    except OSError:
+      continue
+    for fd in fds:
+      try:
+        st = os.stat(f"/proc/{pid}/fd/{fd}")
+      except OSError:
+        continue  # closed mid-scan, or a socket/pipe (stat works
+        # for those too; an error here is a race, not a device)
+      if stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == SND_MAJOR:
+        return True, None
+  return False, None
+
+
+class BtGate:
+  """Bluetooth-mode launch gates with their own retry state:
+  root artifacts and freshness, the system apply (retried from
+  here, since musegadgetd's one-shot attempt may have failed or
+  the param may have been enabled after it started), and the
+  device gate. Returns (problem, address, wait_seconds)."""
+
+  def __init__(self) -> None:
+    self.apply_next = 0.0
+    self.apply_backoff = 30.0
+
+  def check(self) -> tuple:
+    problem = btaudio.root_artifacts_problem(_HERE)
+    if problem is not None:
+      return problem, None, POLL_S
+    ok, reason = btaudio.bluealsa_profiles_applied()
+    if not ok:
+      now = time.monotonic()
+      if now >= self.apply_next:
+        self._apply()
+        ok, reason = btaudio.bluealsa_profiles_applied()
+        if ok:
+          self.apply_backoff = 30.0
+      if not ok:
+        return f"bluetooth audio not applied ({reason}); run system/musegadget/setup_musegadget_btaudio.sh if this persists", None, BT_DEVICE_POLL_S
+    ready, addr, reason = btaudio.resolve_ready_device()
+    if not ready:
+      return f"waiting for a bluetooth audio device ({reason})", None, BT_DEVICE_POLL_S
+    return None, addr, 0
+
+  def _apply(self) -> None:
+    try:
+      out = subprocess.run(["sudo", "-n", btaudio.ROOT_APPLY], capture_output=True, text=True, timeout=180)
+      for line in (out.stdout + out.stderr).strip().splitlines():
+        if line.strip():
+          cloudlog.info("musegadgetwakewordd: %s", line.strip())
+      if out.returncode != 0:
+        cloudlog.warning("musegadgetwakewordd: bluetooth audio apply failed rc=%s", out.returncode)
+    except (OSError, subprocess.TimeoutExpired) as e:
+      cloudlog.warning("musegadgetwakewordd: bluetooth audio apply could not run: %s", e)
+    self.apply_next = time.monotonic() + self.apply_backoff
+    self.apply_backoff = min(600.0, self.apply_backoff * 2)
+
+
+def _stop_child(child, stop: dict) -> None:
+  """The graceful stop walk, shared by the stop request and the
+  Bluetooth-mode re-gates: SIGINT (the client's hangup path),
+  SIGTERM, SIGKILL, all to the child's process group."""
+  for sig, grace in ((signal.SIGINT, 2), (signal.SIGTERM, 1)):
+    if child.poll() is not None:
+      return
+    _signal_group(child.pid, sig)
+    try:
+      child.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+      pass
+  if child.poll() is None:
+    _signal_group(child.pid, signal.SIGKILL)
+    child.wait()
+
+
+def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
+  """Run one voice client and supervise it. Returns (returncode,
+  reason): reason is "exit" for a natural exit, or the Bluetooth
+  supervision outcome -- "device-lost", "mode-flip", "snd-fault",
+  "launch-failure". On a stop request, walk the group down
+  (SIGINT, SIGTERM, SIGKILL) inside the manager's stop budget.
+
+  With bt_addr set (Bluetooth mode), the launch goes through the
+  shim and the root guard launcher, the environment gains the
+  per-launch generated ALSA config, and the monitor loop adds the
+  fd tripwire, the device re-gate, and the mode re-check (the
+  mode re-check runs in both modes: toggling
+  MuseGadgetBtAudioEnabled restarts the child under the new
+  mode rather than leaving the old mode's audio path running)."""
   os.makedirs(WW_DIR, exist_ok=True)
+  launched_bt = bt_addr is not None
+  child_env = dict(env)
+  if launched_bt:
+    launch_id = f"{int(time.time())}-{os.getpid()}"
+    try:
+      config_path = btaudio.write_alsa_config(bt_addr, launch_id)
+    except (OSError, ValueError) as e:
+      cloudlog.error("musegadgetwakewordd: could not generate the bluetooth ALSA config: %s", e)
+      return None, "launch-failure"
+    child_env["ALSA_CONFIG_PATH"] = config_path
+    child_env["MUSEGADGET_BT_AUDIO"] = "1"
+    try:
+      os.unlink(BT_CLIENT_PIDFILE)
+    except OSError:
+      pass
+
   with open(CHILD_LOG, "wb") as log:
-    child = subprocess.Popen([WW_PYTHON, TRAMPOLINE], env=env, stdout=log, stderr=subprocess.STDOUT,
-                             start_new_session=True, preexec_fn=_set_pdeathsig)
+    if launched_bt:
+      child = subprocess.Popen([WW_PYTHON, BT_SHIM], env=child_env, stdin=subprocess.PIPE,
+                               stdout=log, stderr=subprocess.STDOUT,
+                               start_new_session=True, preexec_fn=_set_pdeathsig_term)
+      try:
+        child.stdin.write(json.dumps(child_env).encode())
+        child.stdin.close()
+      except (BrokenPipeError, OSError):
+        pass
+    else:
+      child = subprocess.Popen([WW_PYTHON, TRAMPOLINE], env=child_env, stdout=log, stderr=subprocess.STDOUT,
+                               start_new_session=True, preexec_fn=_set_pdeathsig)
     try:
       with open(PIDFILE, "w") as f:
         f.write(str(child.pid))
     except OSError:
       pass
+
+    reason = "exit"
+    client_pid = None
+    launched_at = time.monotonic()
+    next_regate = launched_at + REGATE_S
+    next_param_check = launched_at + PARAM_CHECK_S
+    regate_fails = 0
     try:
       while child.poll() is None:
         if stop["requested"]:
-          for sig, grace in ((signal.SIGINT, 2), (signal.SIGTERM, 1)):
-            if child.poll() is not None:
-              break
-            _signal_group(child.pid, sig)
-            try:
-              child.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
-              pass
-          if child.poll() is None:
-            _signal_group(child.pid, signal.SIGKILL)
-            child.wait()
+          _stop_child(child, stop)
           break
+        now = time.monotonic()
+        if now >= next_param_check:
+          next_param_check = now + PARAM_CHECK_S
+          if bt_mode_enabled() != launched_bt:
+            cloudlog.warning("musegadgetwakewordd: bluetooth audio mode changed; restarting the voice client")
+            _stop_child(child, stop)
+            reason = "mode-flip"
+            break
+        if launched_bt:
+          if client_pid is None and now - launched_at > 0.5:
+            client_pid = _read_bt_client_pid(child.pid)
+            if client_pid is None and now - launched_at > CLIENT_PID_TIMEOUT_S:
+              cloudlog.error("musegadgetwakewordd: guarded client did not report its pid; treating as a launch failure")
+              _signal_group(child.pid, signal.SIGKILL)
+              child.wait()
+              reason = "launch-failure"
+              break
+          if client_pid is not None:
+            hit, fault = _scan_tree_for_snd(client_pid)
+            if hit or fault:
+              cloudlog.error("musegadgetwakewordd: BLUETOOTH AUDIO FAULT: %s; killing the voice client",
+                             "the guarded client holds a sound device" if hit else f"fd scan failed: {fault}")
+              _signal_group(child.pid, signal.SIGKILL)
+              child.wait()
+              reason = "snd-fault"
+              break
+          if now >= next_regate:
+            next_regate = now + REGATE_S
+            ready, _, why = btaudio.resolve_ready_device()
+            if ready:
+              regate_fails = 0
+            else:
+              regate_fails += 1
+              if regate_fails >= REGATE_FAILS:
+                cloudlog.warning("musegadgetwakewordd: bluetooth audio device lost (%s); stopping the voice client", why)
+                _stop_child(child, stop)
+                reason = "device-lost"
+                break
         time.sleep(0.25)
     finally:
       # Sweep any stray member of the child's group (a helper the
-      # client spawned), then drop the pidfile.
+      # client spawned), then drop the pidfiles.
       _signal_group(child.pid, signal.SIGKILL)
       try:
         os.unlink(PIDFILE)
       except OSError:
         pass
-  return child.returncode
+      if launched_bt:
+        try:
+          os.unlink(BT_CLIENT_PIDFILE)
+        except OSError:
+          pass
+  return child.returncode, reason
+
+
+def _wait_for_param_toggle(stop: dict, was_bt: bool) -> None:
+  """Latch wait after a Bluetooth fault or an SCO-flap latch:
+  nothing relaunches until the mode param toggles (or the
+  supervisor restarts)."""
+  while not stop["requested"]:
+    if bt_mode_enabled() != was_bt:
+      return
+    sleep_or_stop(BT_DEVICE_POLL_S, stop)
 
 
 def main() -> None:
@@ -275,9 +604,11 @@ def main() -> None:
 
   reap_stale_child()
 
+  bt_gate = BtGate()
   last_problem = None
   fast_exits = 0
   resolve_fails = 0
+  flap_exits = 0
   while not stop["requested"]:
     try:
       problem = wakeword_problem(env)
@@ -287,6 +618,17 @@ def main() -> None:
           last_problem = problem
         sleep_or_stop(POLL_S, stop)
         continue
+
+      bt = bt_mode_enabled()
+      bt_addr = None
+      if bt:
+        problem, bt_addr, wait_s = bt_gate.check()
+        if problem is not None:
+          if problem != last_problem:
+            cloudlog.warning("musegadgetwakewordd: waiting: %s", problem)
+            last_problem = problem
+          sleep_or_stop(wait_s, stop)
+          continue
       last_problem = None
 
       vm_id = resolve_vm_id(env)
@@ -301,14 +643,60 @@ def main() -> None:
       child_env = dict(env)
       child_env["MUSEGADGET_VM_ID"] = vm_id
       child_env["MUSEGADGET_WAKE_SENSITIVITY"] = sensitivity()
-      cloudlog.info("musegadgetwakewordd: starting wake-word listening (sensitivity %s); client log at %s",
-                    child_env["MUSEGADGET_WAKE_SENSITIVITY"], CHILD_LOG)
+      child_env["MUSEGADGET_SUPERVISOR_PID"] = str(os.getpid())
+      starttime = _proc_starttime(os.getpid())
+      if starttime is not None:
+        child_env["MUSEGADGET_SUPERVISOR_STARTTIME"] = str(starttime)
+      cloudlog.info("musegadgetwakewordd: starting wake-word listening (sensitivity %s, bluetooth audio %s); client log at %s",
+                    child_env["MUSEGADGET_WAKE_SENSITIVITY"], "on" if bt else "off", CHILD_LOG)
       started = time.monotonic()
-      rc = run_child(child_env, stop)
+      rc, reason = run_child(child_env, stop, bt_addr)
       if stop["requested"]:
         break
       ran = time.monotonic() - started
+
+      if reason == "mode-flip":
+        fast_exits = 0
+        flap_exits = 0
+        continue
+      if reason == "device-lost":
+        fast_exits = 0
+        continue
+      if reason == "snd-fault":
+        cloudlog.error("musegadgetwakewordd: bluetooth audio latched off after a sound-device fault; "
+                       "toggle MuseGadgetBtAudioEnabled to re-arm")
+        _wait_for_param_toggle(stop, bt)
+        continue
+      if reason == "launch-failure":
+        fast_exits += 1
+        backoff = min(MAX_BACKOFF_S, POLL_S * 2 ** fast_exits)
+        cloudlog.warning("musegadgetwakewordd: bluetooth launch failed; backing off %ds", backoff)
+        sleep_or_stop(backoff, stop)
+        continue
+
       cloudlog.warning("musegadgetwakewordd: voice client exited rc=%s after %.0fs; see %s", rc, ran, CHILD_LOG)
+      # A Bluetooth-mode client that exits almost immediately while
+      # its device still reports ready is most likely flapping on
+      # SCO (the car dropping a call-less link). That is a distinct
+      # failure class from a crash: latch it instead of re-attempting
+      # SCO forever, since every attempt can blip the car's audio.
+      if bt and ran < FLAP_EXIT_S:
+        _ready, _addr, _why = btaudio.resolve_ready_device()
+        if _ready:
+          flap_exits += 1
+          if flap_exits >= FLAP_MAX:
+            cloudlog.error("musegadgetwakewordd: %d quick exits with a ready bluetooth device; "
+                           "latching for %ds (possible SCO flap)", flap_exits, FLAP_LATCH_S)
+            flap_exits = 0
+            # Latch for FLAP_LATCH_S, waking early on a toggle.
+            deadline = time.monotonic() + FLAP_LATCH_S
+            while not stop["requested"] and time.monotonic() < deadline:
+              if bt_mode_enabled() != bt:
+                break
+              sleep_or_stop(BT_DEVICE_POLL_S, stop)
+            continue
+      else:
+        flap_exits = 0
       if ran < FAST_EXIT_S:
         fast_exits += 1
         backoff = min(MAX_BACKOFF_S, POLL_S * 2 ** fast_exits)

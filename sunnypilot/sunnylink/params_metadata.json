@@ -741,6 +741,10 @@
     "title": "Muse Gadget Enabled",
     "description": ""
   },
+  "MuseGadgetBtAudioEnabled": {
+    "title": "Muse Gadget Bluetooth Audio",
+    "description": "Route Muse Gadget audio only through Bluetooth devices (the car's hands-free system). The comma's own mic and speaker stay with the comma; with no Bluetooth device connected the gadget has no audio."
+  },
   "NetworkMetered": {
     "title": "Network Usage",
     "description": "",

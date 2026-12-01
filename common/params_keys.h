@@ -235,6 +235,16 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"MuseGadgetWakeWordEnabled", {PERSISTENT, BOOL, "0"}},
     {"MuseGadgetWakeSensitivity", {PERSISTENT, STRING, "default"}},
 
+    // Muse Gadget Bluetooth audio: Erik's audio architecture
+    // (2026-11-30) — the comma's mic and speaker belong exclusively
+    // to comma processes; the Muse SDK (and any later add-on audio)
+    // may use ONLY Bluetooth audio devices. When this is set, the
+    // wake-word supervisor routes the voice client to Bluetooth
+    // (bluealsa) under a guard that makes the comma's sound hardware
+    // unreachable, and launches nothing when no Bluetooth audio
+    // device is connected: no device, no audio, never the codec.
+    {"MuseGadgetBtAudioEnabled", {PERSISTENT, BOOL, "0"}},
+
     // Backup Manager params
     {"BackupManager_CreateBackup", {PERSISTENT, BOOL}},
     {"BackupManager_RestoreVersion", {PERSISTENT, STRING}},
