@@ -184,6 +184,36 @@ class LanePositionBigButton(BigButton):
     self.refresh()
 
 
+WAKE_SENSITIVITY_OPTIONS = ["low", "default", "high"]
+
+
+class MuseWakeSensitivityBigButton(BigButton):
+  # The wake-word listener's sensitivity (MuseGadgetWakeSensitivity,
+  # read by musegadgetwakewordd when it launches the listener; a
+  # change takes effect at the next listener restart). Cycles the
+  # three stops the SDK detector supports. Lives here with the
+  # other Muse controls per Erik's rule that Muse settings
+  # belong in the sunnylink menu (2026-12-01).
+  def __init__(self):
+    super().__init__(tr("wake sensitivity"), "")
+    self.refresh()
+
+  @staticmethod
+  def _get_val() -> str:
+    val = ui_state.params.get("MuseGadgetWakeSensitivity")
+    return val if val in WAKE_SENSITIVITY_OPTIONS else "default"
+
+  def refresh(self):
+    self.set_value(self._get_val())
+
+  def _handle_mouse_release(self, mouse_pos: MousePos):
+    super()._handle_mouse_release(mouse_pos)
+    cur = self._get_val()
+    nxt = WAKE_SENSITIVITY_OPTIONS[(WAKE_SENSITIVITY_OPTIONS.index(cur) + 1) % len(WAKE_SENSITIVITY_OPTIONS)]
+    ui_state.params.put("MuseGadgetWakeSensitivity", nxt)
+    self.refresh()
+
+
 class SunnylinkLayoutMici(NavScroller):
   def __init__(self, back_callback: Callable):
     super().__init__()
@@ -208,6 +238,20 @@ class SunnylinkLayoutMici(NavScroller):
     self._dm_sensitivity_btn = DmSensitivityBigButton()
     self._camera_offset_btn = CameraOffsetBigButton()
     self._lane_pos_btn = LanePositionBigButton()
+    # Muse controls (Erik, 2026-12-01: Muse settings live in the
+    # sunnylink menu). Deliberately NOT gated on sunnylink being
+    # enabled, same as the driver-monitoring button above: the
+    # Muse gadget has nothing to do with the sunnylink service.
+    self._muse_gadget_toggle = BigToggle(text=tr("muse gadget"),
+                                         initial_state=bool(ui_state.params.get("MuseGadgetEnabled")),
+                                         toggle_callback=self._muse_gadget_toggle_callback)
+    self._muse_wake_toggle = BigToggle(text=tr("muse wake word"),
+                                       initial_state=bool(ui_state.params.get("MuseGadgetWakeWordEnabled")),
+                                       toggle_callback=self._muse_wake_toggle_callback)
+    self._muse_bt_audio_toggle = BigToggle(text=tr("muse bluetooth audio"),
+                                           initial_state=bool(ui_state.params.get("MuseGadgetBtAudioEnabled")),
+                                           toggle_callback=self._muse_bt_audio_toggle_callback)
+    self._muse_wake_sensitivity_btn = MuseWakeSensitivityBigButton()
 
     self._scroller.add_widgets([
       self._sunnylink_info,
@@ -215,6 +259,10 @@ class SunnylinkLayoutMici(NavScroller):
       self._dm_sensitivity_btn,
       self._camera_offset_btn,
       self._lane_pos_btn,
+      self._muse_gadget_toggle,
+      self._muse_wake_toggle,
+      self._muse_bt_audio_toggle,
+      self._muse_wake_sensitivity_btn,
       self._sunnylink_sponsor_button,
       self._sunnylink_pair_button,
       self._backup_btn,
@@ -236,6 +284,12 @@ class SunnylinkLayoutMici(NavScroller):
     self._dm_sensitivity_btn.refresh()
     self._camera_offset_btn.refresh()
     self._lane_pos_btn.refresh()
+    # same reasoning for the Muse controls: always visible, state
+    # re-read from the params so SSH-side changes show up here too
+    self._muse_gadget_toggle.set_checked(bool(ui_state.params.get("MuseGadgetEnabled")))
+    self._muse_wake_toggle.set_checked(bool(ui_state.params.get("MuseGadgetWakeWordEnabled")))
+    self._muse_bt_audio_toggle.set_checked(bool(ui_state.params.get("MuseGadgetBtAudioEnabled")))
+    self._muse_wake_sensitivity_btn.refresh()
     self.handle_backup_restore_progress()
 
     self._sunnylink_info.device_id_text.set_text(ui_state.params.get("SunnylinkDongleId") or UNREGISTERED_SUNNYLINK_DONGLE_ID)
@@ -290,6 +344,18 @@ class SunnylinkLayoutMici(NavScroller):
   @staticmethod
   def _sunnylink_uploader_callback(state: bool):
     ui_state.params.put_bool("EnableSunnylinkUploader", state)
+
+  @staticmethod
+  def _muse_gadget_toggle_callback(state: bool):
+    ui_state.params.put_bool("MuseGadgetEnabled", state)
+
+  @staticmethod
+  def _muse_wake_toggle_callback(state: bool):
+    ui_state.params.put_bool("MuseGadgetWakeWordEnabled", state)
+
+  @staticmethod
+  def _muse_bt_audio_toggle_callback(state: bool):
+    ui_state.params.put_bool("MuseGadgetBtAudioEnabled", state)
 
   def _handle_backup_restore_btn(self, restore: bool = False):
     lbl = tr("slide to restore") if restore else tr("slide to backup")

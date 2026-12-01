@@ -102,6 +102,7 @@ PYEOF
 # The supervisor's per-launch config directory (comma-owned; the
 # apply never writes here, but be explicit after any root run).
 install -d -m 0755 -o comma -g "$COMMA_GROUP" "$BT_DIR"
+install -d -m 0755 -o comma -g "$COMMA_GROUP" "$ROOT/wakeword"
 
 # --- system apply (phone class + hfp-ag), idempotent ---
 say "applying the bluetooth audio system configuration"

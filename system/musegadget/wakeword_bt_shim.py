@@ -38,6 +38,8 @@ A second, independent lifeline lives in the client itself: the
 trampoline watches the supervisor's pid/starttime and exits if
 the supervisor vanishes.
 """
+
+from __future__ import annotations
 import os
 import signal
 import subprocess
@@ -103,7 +105,6 @@ def main() -> int:
     print("wakeword_bt_shim: environment payload too large", file=sys.stderr)
     return 70
 
-  launched_at = time.time()
   child = subprocess.Popen(["sudo", "-n", "/usr/bin/python3", "-I", "-B", GUARD_LAUNCHER],
                            stdin=subprocess.PIPE)
 
@@ -114,14 +115,17 @@ def main() -> int:
   def _on_sigint(signum, frame):
     # The supervisor's stop walk signals this shim's process
     # group, which reaches the client directly UNLESS sudo put
-    # the client in its own session (use_pty). Forward the same
-    # signal to the client pid so the graceful path starts in
-    # both cases; a duplicate SIGINT is harmless.
+    # the client in its own process group (use_pty). Forward the
+    # signal ONLY in that case: when the client shares this
+    # group it already has the SIGINT, and a second one landing
+    # inside its hangup path would raise KeyboardInterrupt again
+    # and can skip the clean session teardown.
     pid, _ = _client_pid()
     if pid is not None:
       try:
-        os.kill(pid, signal.SIGINT)
-      except (ProcessLookupError, PermissionError):
+        if os.getpgid(pid) != os.getpgrp():
+          os.kill(pid, signal.SIGINT)
+      except (ProcessLookupError, PermissionError, OSError):
         pass
 
   signal.signal(signal.SIGTERM, _on_sigterm)
@@ -135,20 +139,26 @@ def main() -> int:
   rc = child.wait()
   if rc is not None and rc != 0 and not (3 <= rc <= 79) and rc > 0:
     # Distinguish "sudo itself failed" (or the launcher never
-    # ran) from a client exit: if the launcher ran, it wrote a
-    # fresh bt-client.pid before doing anything else. Without
-    # one, this is a launch-chain failure (75), not a client
-    # crash -- the supervisor must not count it as an SCO flap.
-    try:
-      fresh = os.path.getmtime(CLIENT_PIDFILE) >= launched_at - 1
-    except OSError:
-      fresh = False
-    if not fresh:
+    # ran) from a client exit: if the launcher ran, it wrote
+    # bt-client.pid before doing anything else. Without one,
+    # this is a launch-chain failure (75), not a client crash --
+    # the supervisor must not count it as an SCO flap.
+    # Existence is the whole test: the supervisor unlinks the
+    # pidfile before every Bluetooth launch, so any pidfile
+    # present now was written by THIS launch's launcher. (A
+    # wall-clock comparison would add a failure mode -- the
+    # comma sets its clock from GPS/NTP right around the first
+    # launches -- for no benefit.)
+    if not os.path.exists(CLIENT_PIDFILE):
       return 75
   if rc is not None and rc < 0:
     # The child died by a signal; die the same way so the
     # supervisor's poll reports it identically.
     sig = -rc
+    if sig in (signal.SIGKILL, signal.SIGSTOP):
+      # Uncatchable: there is no disposition to restore
+      # (installing one raises); report the conventional code.
+      return 128 + sig
     signal.signal(sig, signal.SIG_DFL)
     os.kill(os.getpid(), sig)
     time.sleep(1)

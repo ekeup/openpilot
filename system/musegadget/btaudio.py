@@ -38,6 +38,8 @@ module never touches the comma's audio path, and nothing here runs
 at import time. Stdlib only: the root apply path executes a copy of
 this file, and it must not depend on the live tree.
 """
+
+from __future__ import annotations
 import fcntl
 import hashlib
 import json
@@ -241,7 +243,7 @@ def resolve_ready_device() -> tuple:
 
 
 # ----------------------------------------------------------------
-# Apply verification (unprivileged; used by the supervisors' gates)
+# Apply verification (unprivileged; used by the supervisor's gate)
 
 def _service_main_pid(service: str) -> int:
   rc, out = _run(["systemctl", "show", service, "-p", "MainPID", "-p", "ActiveState"], timeout=10)
@@ -261,8 +263,11 @@ def _service_main_pid(service: str) -> int:
 def bluealsa_profiles_applied() -> tuple:
   """(ok, reason): the RUNNING bluealsa process carries hfp-ag
   (checked via its /proc cmdline, not the unit file, so a loaded-
-  but-not-restarted unit does not pass) and bluetoothd lists the
-  Handsfree Audio Gateway UUID (the SDP record exists)."""
+  but-not-restarted unit does not pass), bluetoothd lists the
+  Handsfree Audio Gateway UUID (the SDP record exists), and the
+  adapter presents the phone device class (so a system where the
+  config bind was lost mid-boot does not pass on profiles
+  alone)."""
   pid = _service_main_pid("bluealsa.service")
   if pid <= 0:
     return False, "bluealsa-not-running"
@@ -276,6 +281,9 @@ def bluealsa_profiles_applied() -> tuple:
   rc, out = _run(["bluetoothctl", "show"], timeout=10)
   if rc != 0 or HFP_AG_UUID not in out.lower():
     return False, "hfp-ag-uuid-not-registered"
+  m = re.search(r"Class:\s*0x([0-9a-fA-F]+)", out)
+  if not m or (int(m.group(1), 16) & 0x1FFF) != 0x020C:
+    return False, "adapter-class-not-phone"
   return True, "applied"
 
 

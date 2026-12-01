@@ -44,6 +44,8 @@ or mount failed, 73 privilege drop failed, 74 pidfile failed,
 75 selftest failed. A successful launch execs, so the client's own
 exit status replaces this process's.
 """
+
+from __future__ import annotations
 import ctypes
 import json
 import os

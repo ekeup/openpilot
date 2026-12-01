@@ -89,6 +89,8 @@ either direction restarts the child under the new mode.
 This module is imported by the manager at every start, so imports
 stay minimal with no side effects; all work happens in main().
 """
+
+from __future__ import annotations
 import ctypes
 import json
 import os
@@ -97,6 +99,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 from openpilot.common.params import Params
@@ -137,8 +140,10 @@ REGATE_FAILS = 3
 PARAM_CHECK_S = 2.0
 CLIENT_PID_TIMEOUT_S = 10.0
 FLAP_EXIT_S = 20.0
+DEVICE_LOST_FLAP_S = 60.0
 FLAP_MAX = 4
 FLAP_LATCH_S = 1800
+SCAN_S = 2.0
 SND_MAJOR = 116
 
 # Resolve the leased VM the way the SDK's own service does
@@ -202,17 +207,35 @@ def _proc_starttime(pid: int) -> int | None:
     return None
 
 
-def bt_mode_enabled(fallback: bool = False) -> bool:
-  """MuseGadgetBtAudioEnabled, read tolerantly: a params build
-  that predates the key (or any other read failure) must not kill
-  a healthy child or the supervisor loop. Callers pass the mode
-  they already believe in as the fallback -- in the monitor loop
-  that is the launched mode, so a transient bad read can never
-  flip a running Bluetooth child back to the comma's hardware."""
+BT_PARAM_FILE = "/data/params/d/MuseGadgetBtAudioEnabled"
+
+
+def _read_bt_param() -> bool | None:
+  """MuseGadgetBtAudioEnabled, or None when it cannot be read.
+  Falls back to the param file itself: a params library build
+  that predates the key raises on get_bool, and that must not
+  wedge the supervisor (or read as "off") when the file is
+  sitting right there."""
   try:
     return Params().get_bool("MuseGadgetBtAudioEnabled")
   except Exception:  # noqa: BLE001
-    return fallback
+    pass
+  try:
+    with open(BT_PARAM_FILE, "rb") as f:
+      return f.read().strip() == b"1"
+  except OSError:
+    return None
+
+
+def bt_mode_enabled(fallback: bool = False) -> bool:
+  """MuseGadgetBtAudioEnabled, read tolerantly: a read failure
+  must not kill a healthy child or the supervisor loop. Callers
+  pass the mode they already believe in as the fallback -- in
+  the monitor loop that is the launched mode, so a transient
+  bad read can never flip a running Bluetooth child back to
+  the comma's hardware."""
+  val = _read_bt_param()
+  return fallback if val is None else val
 
 
 def read_bt_mode() -> bool | None:
@@ -220,10 +243,7 @@ def read_bt_mode() -> bool | None:
   read itself failed. A failed read must produce a wait, never a
   non-Bluetooth launch -- "unreadable" is not "off", and off
   means the comma's hardware."""
-  try:
-    return Params().get_bool("MuseGadgetBtAudioEnabled")
-  except Exception:  # noqa: BLE001
-    return None
+  return _read_bt_param()
 
 
 def sleep_or_stop(seconds: float, stop: dict) -> None:
@@ -441,10 +461,10 @@ def _scan_tree_for_snd(root_pid: int) -> tuple:
 
 class BtGate:
   """Bluetooth-mode launch gates with their own retry state:
-  root artifacts and freshness, the system apply (retried from
-  here, since musegadgetd's one-shot attempt may have failed or
-  the param may have been enabled after it started), and the
-  device gate. Returns (problem, address, wait_seconds)."""
+  root artifacts and freshness, the system apply (owned and
+  retried from here -- it is the only apply path, so a reboot
+  or a param enabled later is picked up), and the device gate.
+  Returns (problem, address, wait_seconds)."""
 
   def __init__(self) -> None:
     self.apply_next = 0.0
@@ -474,6 +494,15 @@ class BtGate:
   APPLY_LOG = os.path.join(WW_DIR, "bt-apply.log")
 
   def _apply(self, stop: dict) -> None:
+    # The apply log lives in WW_DIR, which run_child creates --
+    # but the gate runs BEFORE any child, so after a reboot on a
+    # system where the directory was never created, the log open
+    # would fail and the gate would retry forever without ever
+    # applying. Create it here too.
+    try:
+      os.makedirs(WW_DIR, exist_ok=True)
+    except OSError:
+      pass
     # Polled rather than run(): a stop request during the apply
     # must be honored within the manager's budget, not after up
     # to minutes of service restarts. Output goes to a FILE, not
@@ -592,6 +621,7 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
     client_pid = None
     client_starttime = None
     launched_at = time.monotonic()
+    last_scan = launched_at
     next_param_check = launched_at + PARAM_CHECK_S
     mode_mismatch = 0
     scan_faults = 0
@@ -625,7 +655,6 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
 
     regate_thread = None
     if launched_bt:
-      import threading
       regate_thread = threading.Thread(target=_regate_loop, daemon=True, name="bt-regate")
       regate_thread.start()
     try:
@@ -654,11 +683,18 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
             client_pid, client_starttime = _read_bt_client_pid(child.pid)
             if client_pid is None and now - launched_at > CLIENT_PID_TIMEOUT_S:
               cloudlog.error("musegadgetwakewordd: guarded client did not report its pid; treating as a launch failure")
-              _signal_group(child.pid, signal.SIGKILL)
-              child.wait()
+              # Graceful walk, NOT a bare group SIGKILL: if sudo
+              # put the client in its own session the group signal
+              # cannot reach it, but the SIGTERM step reaches the
+              # shim, whose handler kills the client through the
+              # pidfile (cmdline-verified, ancestry-independent).
+              # The trampoline's ancestor check is the backstop
+              # for a client exec'd after this walk gives up.
+              _stop_child(child, stop)
               reason = "launch-failure"
               break
-          if client_pid is not None:
+          if client_pid is not None and now - last_scan >= SCAN_S:
+            last_scan = now
             hit, fault = _scan_tree_for_snd(client_pid)
             if hit:
               cloudlog.error("musegadgetwakewordd: BLUETOOTH AUDIO FAULT: the guarded client holds a sound device; killing the voice client")
@@ -722,10 +758,22 @@ def _kill_client_tree(child, client_pid: int, client_starttime: int | None) -> N
 def _wait_for_param_toggle(stop: dict, was_bt: bool) -> None:
   """Latch wait after a Bluetooth fault or an SCO-flap latch:
   nothing relaunches until the mode param toggles (or the
-  supervisor restarts)."""
+  supervisor restarts). The fallback is the latched mode itself:
+  a transient read failure must not look like a toggle and
+  re-arm the latch."""
   while not stop["requested"]:
-    if bt_mode_enabled() != was_bt:
+    if bt_mode_enabled(was_bt) != was_bt:
       return
+    sleep_or_stop(BT_DEVICE_POLL_S, stop)
+
+
+def _flap_latch_wait(stop: dict, bt: bool) -> None:
+  """The SCO-flap latch: wait FLAP_LATCH_S, waking early if the
+  mode param toggles."""
+  deadline = time.monotonic() + FLAP_LATCH_S
+  while not stop["requested"] and time.monotonic() < deadline:
+    if bt_mode_enabled(bt) != bt:
+      break
     sleep_or_stop(BT_DEVICE_POLL_S, stop)
 
 
@@ -807,6 +855,21 @@ def main() -> None:
         continue
       if reason == "device-lost":
         fast_exits = 0
+        # A device lost almost immediately after launch is the
+        # likely shape of the car dropping a call-less SCO link:
+        # the device vanishes, the child stops, the car
+        # reconnects, and the cycle would repeat every ~20 s
+        # forever, blipping the car's audio each time. Count
+        # quick device-lost exits toward the same flap latch.
+        if bt and ran < DEVICE_LOST_FLAP_S:
+          flap_exits += 1
+          if flap_exits >= FLAP_MAX:
+            cloudlog.error("musegadgetwakewordd: %d quick device losses after launch; "
+                           "latching for %ds (possible SCO flap)", flap_exits, FLAP_LATCH_S)
+            flap_exits = 0
+            _flap_latch_wait(stop, bt)
+        else:
+          flap_exits = 0
         continue
       if reason == "snd-fault":
         cloudlog.error("musegadgetwakewordd: bluetooth audio latched off after a sound-device fault; "
@@ -821,10 +884,13 @@ def main() -> None:
         continue
 
       # Launch-chain failures (the trampoline's refusal, the
-      # launcher's 70-79 range, the shim's 70) are their own class:
-      # exponential backoff, no SCO-flap accounting, and a log line
-      # that says what actually failed.
-      if bt and rc is not None and (rc == 3 or 70 <= rc <= 79):
+      # launcher's 70-79 range, the shim's 70, and death by the
+      # launcher's own 30 s alarm relayed through sudo -- the
+      # client can never die by SIGALRM, the alarm is cleared
+      # before its exec) are their own class: exponential
+      # backoff, no SCO-flap accounting, and a log line that says
+      # what actually failed.
+      if bt and rc is not None and (rc == 3 or 70 <= rc <= 79 or rc == -signal.SIGALRM):
         fast_exits += 1
         backoff = min(MAX_BACKOFF_S, POLL_S * 2 ** fast_exits)
         cloudlog.warning("musegadgetwakewordd: bluetooth launch chain failed rc=%s after %.0fs; backing off %ds; see %s",
@@ -848,12 +914,7 @@ def main() -> None:
             cloudlog.error("musegadgetwakewordd: %d quick exits with a ready bluetooth device; "
                            "latching for %ds (possible SCO flap)", flap_exits, FLAP_LATCH_S)
             flap_exits = 0
-            # Latch for FLAP_LATCH_S, waking early on a toggle.
-            deadline = time.monotonic() + FLAP_LATCH_S
-            while not stop["requested"] and time.monotonic() < deadline:
-              if bt_mode_enabled() != bt:
-                break
-              sleep_or_stop(BT_DEVICE_POLL_S, stop)
+            _flap_latch_wait(stop, bt)
             continue
       else:
         flap_exits = 0

@@ -28,6 +28,8 @@ Two guards run before the SDK is imported:
   surprise refuses the launch: in Bluetooth mode the gadget gets
   Bluetooth audio or silence, never the comma's hardware.
 """
+
+from __future__ import annotations
 import os
 import sys
 import threading
@@ -51,33 +53,74 @@ def _proc_starttime(pid: int) -> int | None:
     return None
 
 
+def _has_ancestor(target: int) -> bool | None:
+  """True when target is in this process's ppid chain, False
+  when the chain provably ends without it, None when the chain
+  could not be read (act on False, never on None)."""
+  cur = os.getpid()
+  for _ in range(8):
+    try:
+      with open(f"/proc/{cur}/stat", "rb") as f:
+        data = f.read()
+      ppid = int(data[data.rfind(b")") + 2:].split()[1])
+    except (OSError, IndexError, ValueError):
+      return None
+    if ppid == target:
+      return True
+    if ppid <= 1:
+      return False
+    cur = ppid
+  return False
+
+
+def _supervisor_gone(pid: int, starttime: int) -> bool:
+  """Definitive evidence that the supervisor is gone: its /proc
+  entry is absent, its starttime no longer matches (the pid was
+  recycled), or it is provably not an ancestor anymore (the
+  launch chain -- shim, sudo -- died and this process was
+  reparented). A transient read failure is NOT evidence: the
+  caller skips the tick instead of exiting."""
+  if not os.path.exists(f"/proc/{pid}"):
+    return True
+  seen = _proc_starttime(pid)
+  if seen is not None and seen != starttime:
+    return True
+  return _has_ancestor(pid) is False
+
+
 def _lifeline() -> None:
+  if os.environ.get("MUSEGADGET_BT_AUDIO") != "1":
+    # Non-Bluetooth launches keep PDEATHSIG (SIGKILL) from the
+    # supervisor's Popen: the kernel delivers it the moment the
+    # supervisor dies, which is strictly stronger than this
+    # poll -- and a poll that misreads /proc could kill a
+    # healthy listener. No lifeline thread outside Bluetooth
+    # mode; param-off stays byte-for-byte the parent's design.
+    return
   pid_raw = os.environ.get("MUSEGADGET_SUPERVISOR_PID", "")
   start_raw = os.environ.get("MUSEGADGET_SUPERVISOR_STARTTIME", "")
-  bt = os.environ.get("MUSEGADGET_BT_AUDIO") == "1"
   if not pid_raw.isdigit() or not start_raw.isdigit():
-    if bt:
-      # In Bluetooth mode PDEATHSIG died at the setuid sudo exec,
-      # so this lifeline is a load-bearing guarantee, not a
-      # nicety: a client that cannot watch its supervisor must
-      # not run at all.
-      print("wakeword_voice_call: refusing to start: no supervisor lifeline values in the environment",
-            file=sys.stderr)
-      sys.exit(71)
-    return
+    # In Bluetooth mode PDEATHSIG died at the setuid sudo exec,
+    # so this lifeline is a load-bearing guarantee, not a
+    # nicety: a client that cannot watch its supervisor must
+    # not run at all.
+    print("wakeword_voice_call: refusing to start: no supervisor lifeline values in the environment",
+          file=sys.stderr)
+    sys.exit(71)
   pid, starttime = int(pid_raw), int(start_raw)
-  if _proc_starttime(pid) != starttime:
-    if bt:
-      print("wakeword_voice_call: refusing to start: the supervisor is already gone or recycled",
-            file=sys.stderr)
-      sys.exit(71)
-    return  # non-Bluetooth: PDEATHSIG still guards this launch;
-    # do not exit a healthy one over a stale env value.
+  if _supervisor_gone(pid, starttime):
+    print("wakeword_voice_call: refusing to start: the supervisor is already gone or recycled",
+          file=sys.stderr)
+    sys.exit(71)
 
   def _watch() -> None:
     while True:
       time.sleep(2)
-      if _proc_starttime(pid) != starttime:
+      try:
+        gone = _supervisor_gone(pid, starttime)
+      except Exception:  # noqa: BLE001 -- a bad tick must not kill the watch
+        gone = False
+      if gone:
         os._exit(71)
 
   threading.Thread(target=_watch, daemon=True, name="supervisor-lifeline").start()
