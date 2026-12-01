@@ -189,5 +189,6 @@ fi
 say "installed Muse Gadget wake word (SDK $SDK_REF): library at $LIBRARY_DST, venv at $VENV"
 say "listening stays OFF. To enable: set MuseGadgetEnabled=1 and MuseGadgetWakeWordEnabled=1;"
 say "MuseGadgetWakeSensitivity (low, default, high) picks the detector preset."
-say "note: the listener is gated offroad-only for now -- micd and soundd hold the"
-say "car's single capture/playback devices while driving, and sharing them is untested."
+say "note: the listener runs offroad and onroad (Erik's call, 2026-11-30) -- micd and"
+say "soundd hold the car's single capture/playback devices while driving, and sharing"
+say "them is untested; the car's visual alert is Erik's accepted cover for that risk."

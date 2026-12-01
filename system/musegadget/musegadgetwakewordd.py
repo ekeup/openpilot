@@ -18,11 +18,14 @@ client goes back to listening. A wake-started call replaces any other
 active call on the VM, the phone's included -- that is the SDK's
 one-call-per-VM rule, not something this supervisor can soften.
 
-Scope for now: process_config gates this process to offroad (not
-started). The car has exactly one capture and one playback device,
-and micd and soundd hold them while driving; whether the wake
-client's streams can share them is untested, and alert sounds are
-not worth the risk. Onroad listening waits on that test.
+Scope: process_config runs this process whenever the two params
+below are set, offroad and onroad alike. It was offroad-only at
+first: the car has exactly one capture and one playback device,
+micd and soundd hold them while driving, and whether the wake
+client's streams can share them is still untested. Erik directed
+onroad listening anyway (2026-11-30): the car also shows a visual
+alert, which he considers sufficient cover for the audio-sharing
+risk.
 
 This process is gated on MuseGadgetEnabled and
 MuseGadgetWakeWordEnabled, so the microphone stays closed unless
