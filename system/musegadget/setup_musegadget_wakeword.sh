@@ -104,6 +104,11 @@ done
 # later step failing does not force a slow rebuild on the rerun.
 lib_ref="$(cat "$BUILD_OUT/VERSION" 2>/dev/null || true)"
 if [ ! -f "$BUILD_OUT/libmuse_wakeword.so" ] || [ "$lib_ref" != "$SDK_REF" ]; then
+  # Start the build output clean: a pin change or a half-failed build
+  # must not leave stale objects next to the new library. The
+  # download cache goes with it; the archives are checksum-pinned
+  # and simply download again.
+  rm -rf "$BUILD_OUT"
   build_env=()
   if ! command -v unzip >/dev/null; then
     shim="$(mktemp -d "$WW_DIR/.unzip-shim.XXXXXX")"

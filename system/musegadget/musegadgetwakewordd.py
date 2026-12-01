@@ -119,8 +119,12 @@ def _set_pdeathsig() -> None:
   # PR_SET_PDEATHSIG: the child gets SIGKILL when this supervisor
   # dies, however it dies. Runs in the forked child (preexec_fn);
   # this process is single-threaded at launch, which is what makes
-  # preexec_fn safe here.
+  # preexec_fn safe here. The getppid check closes the race where
+  # the supervisor died before the prctl landed: a reparented child
+  # (ppid 1) kills itself instead of listening on, orphaned.
   ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
+  if os.getppid() == 1:
+    os.kill(os.getpid(), signal.SIGKILL)
 
 
 def sleep_or_stop(seconds: float, stop: dict) -> None:
