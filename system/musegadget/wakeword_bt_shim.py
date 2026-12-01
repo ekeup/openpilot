@@ -49,20 +49,36 @@ CLIENT_PIDFILE = "/data/musegadget/wakeword/bt-client.pid"
 MAX_ENV_BYTES = 65536
 
 
-def _client_pid() -> int | None:
+def _client_pid() -> tuple:
+  """(pid, starttime) of the guarded client from the launcher's
+  pidfile, cmdline-verified, or (None, None). The starttime is
+  the identity check for later kills: a recycled pid must never
+  be signalled."""
   try:
     with open(CLIENT_PIDFILE) as f:
       pid = int(f.read().strip())
     with open(f"/proc/{pid}/cmdline", "rb") as f:
       if "wakeword_voice_call" not in f.read().decode("utf-8", "replace"):
-        return None
-    return pid
-  except (OSError, ValueError):
-    return None
+        return None, None
+    with open(f"/proc/{pid}/stat", "rb") as f:
+      data = f.read()
+    starttime = int(data[data.rfind(b")") + 2:].split()[19])
+    return pid, starttime
+  except (OSError, ValueError, IndexError):
+    return None, None
+
+
+def _pid_is(pid: int, starttime: int) -> bool:
+  try:
+    with open(f"/proc/{pid}/stat", "rb") as f:
+      data = f.read()
+    return int(data[data.rfind(b")") + 2:].split()[19]) == starttime
+  except (OSError, ValueError, IndexError):
+    return False
 
 
 def _kill_client() -> None:
-  pid = _client_pid()
+  pid, starttime = _client_pid()
   if pid is None:
     return
   try:
@@ -71,15 +87,14 @@ def _kill_client() -> None:
     return
   deadline = time.monotonic() + 3
   while time.monotonic() < deadline:
-    try:
-      os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):
+    if not _pid_is(pid, starttime):
       return
     time.sleep(0.1)
-  try:
-    os.kill(pid, signal.SIGKILL)
-  except (ProcessLookupError, PermissionError):
-    pass
+  if _pid_is(pid, starttime):
+    try:
+      os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+      pass
 
 
 def main() -> int:
@@ -88,6 +103,7 @@ def main() -> int:
     print("wakeword_bt_shim: environment payload too large", file=sys.stderr)
     return 70
 
+  launched_at = time.time()
   child = subprocess.Popen(["sudo", "-n", "/usr/bin/python3", "-I", "-B", GUARD_LAUNCHER],
                            stdin=subprocess.PIPE)
 
@@ -95,7 +111,21 @@ def main() -> int:
     _kill_client()
     os._exit(1)
 
+  def _on_sigint(signum, frame):
+    # The supervisor's stop walk signals this shim's process
+    # group, which reaches the client directly UNLESS sudo put
+    # the client in its own session (use_pty). Forward the same
+    # signal to the client pid so the graceful path starts in
+    # both cases; a duplicate SIGINT is harmless.
+    pid, _ = _client_pid()
+    if pid is not None:
+      try:
+        os.kill(pid, signal.SIGINT)
+      except (ProcessLookupError, PermissionError):
+        pass
+
   signal.signal(signal.SIGTERM, _on_sigterm)
+  signal.signal(signal.SIGINT, _on_sigint)
 
   try:
     child.stdin.write(payload)
@@ -103,6 +133,18 @@ def main() -> int:
   except (BrokenPipeError, OSError):
     pass
   rc = child.wait()
+  if rc is not None and rc != 0 and not (3 <= rc <= 79) and rc > 0:
+    # Distinguish "sudo itself failed" (or the launcher never
+    # ran) from a client exit: if the launcher ran, it wrote a
+    # fresh bt-client.pid before doing anything else. Without
+    # one, this is a launch-chain failure (75), not a client
+    # crash -- the supervisor must not count it as an SCO flap.
+    try:
+      fresh = os.path.getmtime(CLIENT_PIDFILE) >= launched_at - 1
+    except OSError:
+      fresh = False
+    if not fresh:
+      return 75
   if rc is not None and rc < 0:
     # The child died by a signal; die the same way so the
     # supervisor's poll reports it identically.

@@ -48,6 +48,9 @@ die() { printf 'setup_musegadget_btaudio: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = "--revert" ]; then
   [ "$(id -u)" = "0" ] || die "--revert must run as root"
+  if [ "$(cat /data/params/d/MuseGadgetBtAudioEnabled 2>/dev/null || true)" = "1" ]; then
+    die "MuseGadgetBtAudioEnabled is on; the supervisor's gate would re-apply within seconds -- set it to 0 first"
+  fi
   say "reverting the bluetooth audio system changes (root copies and params are untouched)"
   # btaudio's revert restores the BASE install's state exactly:
   # drop-in removed, and main.conf bound once to the base-style

@@ -215,6 +215,17 @@ def bt_mode_enabled(fallback: bool = False) -> bool:
     return fallback
 
 
+def read_bt_mode() -> bool | None:
+  """Strict read for launch decisions in main(): None when the
+  read itself failed. A failed read must produce a wait, never a
+  non-Bluetooth launch -- "unreadable" is not "off", and off
+  means the comma's hardware."""
+  try:
+    return Params().get_bool("MuseGadgetBtAudioEnabled")
+  except Exception:  # noqa: BLE001
+    return None
+
+
 def sleep_or_stop(seconds: float, stop: dict) -> None:
   """Sleep in short slices so a stop request is honored promptly;
   a plain time.sleep would resume after the signal handler (PEP 475)
@@ -346,20 +357,25 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
     pass
 
 
-def _read_bt_client_pid(shim_pid: int) -> int | None:
-  """The guarded client's pid from the launcher's pidfile,
-  verified: its cmdline is the voice client and its ancestor
-  chain reaches the shim the supervisor launched."""
+def _read_bt_client_pid(shim_pid: int) -> tuple:
+  """(pid, starttime) of the guarded client from the launcher's
+  pidfile, verified: its cmdline is the voice client and its
+  ancestor chain reaches the shim the supervisor launched. The
+  starttime is captured so later kills can re-verify identity --
+  a recycled pid must never be signalled."""
   try:
     with open(BT_CLIENT_PIDFILE) as f:
       pid = int(f.read().strip())
   except (OSError, ValueError):
-    return None
+    return None, None
   if pid <= 0 or "wakeword_voice_call" not in _cmdline(pid):
-    return None
+    return None, None
   if shim_pid not in _ancestors(pid):
-    return None
-  return pid
+    return None, None
+  starttime = _proc_starttime(pid)
+  if starttime is None:
+    return None, None
+  return pid, starttime
 
 
 def _descendants(root_pid: int) -> set:
@@ -455,35 +471,49 @@ class BtGate:
       return f"waiting for a bluetooth audio device ({reason})", None, BT_DEVICE_POLL_S
     return None, addr, 0
 
+  APPLY_LOG = os.path.join(WW_DIR, "bt-apply.log")
+
   def _apply(self, stop: dict) -> None:
     # Polled rather than run(): a stop request during the apply
     # must be honored within the manager's budget, not after up
-    # to minutes of service restarts. On stop (or the cap) the
+    # to minutes of service restarts. Output goes to a FILE, not
+    # a pipe: an abandoned pipe would close under the root apply
+    # and kill it mid-restart with a broken-pipe error, and an
+    # undrained one could block it. On stop (or the cap) the
     # apply is left running -- it is root-owned, the supervisor
     # cannot kill it, and its own lock serializes the next
     # attempt while its stamp makes a completed run detectable.
     try:
-      proc = subprocess.Popen(["sudo", "-n", btaudio.ROOT_APPLY],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+      log_file = open(self.APPLY_LOG, "wb")
     except OSError as e:
-      cloudlog.warning("musegadgetwakewordd: bluetooth audio apply could not start: %s", e)
+      cloudlog.warning("musegadgetwakewordd: bluetooth audio apply log could not open: %s", e)
       self._schedule_retry()
       return
-    deadline = time.monotonic() + 300
-    while proc.poll() is None and not stop["requested"] and time.monotonic() < deadline:
-      time.sleep(0.25)
+    with log_file:
+      try:
+        proc = subprocess.Popen(["sudo", "-n", btaudio.ROOT_APPLY],
+                                stdout=log_file, stderr=subprocess.STDOUT)
+      except OSError as e:
+        cloudlog.warning("musegadgetwakewordd: bluetooth audio apply could not start: %s", e)
+        self._schedule_retry()
+        return
+      deadline = time.monotonic() + 300
+      while proc.poll() is None and not stop["requested"] and time.monotonic() < deadline:
+        time.sleep(0.25)
     if proc.poll() is None:
-      cloudlog.warning("musegadgetwakewordd: bluetooth audio apply still running; leaving it to finish under its lock")
+      cloudlog.warning("musegadgetwakewordd: bluetooth audio apply still running; leaving it to finish under its lock (log at %s)",
+                       self.APPLY_LOG)
     else:
       try:
-        out = proc.stdout.read() if proc.stdout else ""
+        with open(self.APPLY_LOG) as f:
+          lines = f.read().strip().splitlines()
       except OSError:
-        out = ""
-      for line in out.strip().splitlines():
+        lines = []
+      for line in lines[-10:]:
         if line.strip():
           cloudlog.info("musegadgetwakewordd: %s", line.strip())
       if proc.returncode != 0:
-        cloudlog.warning("musegadgetwakewordd: bluetooth audio apply failed rc=%s", proc.returncode)
+        cloudlog.warning("musegadgetwakewordd: bluetooth audio apply failed rc=%s; log at %s", proc.returncode, self.APPLY_LOG)
     self._schedule_retry()
 
   def _schedule_retry(self) -> None:
@@ -560,6 +590,7 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
 
     reason = "exit"
     client_pid = None
+    client_starttime = None
     launched_at = time.monotonic()
     next_param_check = launched_at + PARAM_CHECK_S
     mode_mismatch = 0
@@ -571,8 +602,18 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
     regate = {"fails": 0, "why": "", "done": False}
 
     def _regate_loop() -> None:
+      # Sleep before the first probe: the gate just passed, and a
+      # transient miss during SCO setup must not count toward
+      # device loss. An exception counts as a failure -- a thread
+      # that dies silently would disable device-loss detection.
+      end = time.monotonic() + REGATE_S
+      while not regate["done"] and time.monotonic() < end:
+        time.sleep(0.25)
       while not regate["done"] and child.poll() is None:
-        ready, _, why = btaudio.resolve_ready_device()
+        try:
+          ready, _, why = btaudio.resolve_ready_device()
+        except Exception as e:  # noqa: BLE001
+          ready, why = False, f"regate error: {e}"
         if ready:
           regate["fails"] = 0
         else:
@@ -610,7 +651,7 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
             mode_mismatch = 0
         if launched_bt:
           if client_pid is None and now - launched_at > 0.5:
-            client_pid = _read_bt_client_pid(child.pid)
+            client_pid, client_starttime = _read_bt_client_pid(child.pid)
             if client_pid is None and now - launched_at > CLIENT_PID_TIMEOUT_S:
               cloudlog.error("musegadgetwakewordd: guarded client did not report its pid; treating as a launch failure")
               _signal_group(child.pid, signal.SIGKILL)
@@ -621,14 +662,14 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
             hit, fault = _scan_tree_for_snd(client_pid)
             if hit:
               cloudlog.error("musegadgetwakewordd: BLUETOOTH AUDIO FAULT: the guarded client holds a sound device; killing the voice client")
-              _kill_client_tree(child, client_pid)
+              _kill_client_tree(child, client_pid, client_starttime)
               reason = "snd-fault"
               break
             if fault:
               scan_faults += 1
               if scan_faults >= 3:
                 cloudlog.error("musegadgetwakewordd: BLUETOOTH AUDIO FAULT: fd scan failed repeatedly (%s); killing the voice client", fault)
-                _kill_client_tree(child, client_pid)
+                _kill_client_tree(child, client_pid, client_starttime)
                 reason = "snd-fault"
                 break
             else:
@@ -644,9 +685,11 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
       # Sweep any stray member of the child's group (a helper the
       # client spawned), then drop the pidfiles. In Bluetooth mode
       # also kill the client by pid directly: if sudo put it in
-      # its own session (use_pty), the group sweep cannot reach it.
+      # its own session (use_pty), the group sweep cannot reach
+      # it. The pid's starttime is re-verified first -- it may
+      # have been recycled since the client died.
       _signal_group(child.pid, signal.SIGKILL)
-      if launched_bt and client_pid is not None:
+      if launched_bt and client_pid is not None and _proc_starttime(client_pid) == client_starttime:
         try:
           os.kill(client_pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -663,12 +706,13 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None) -> tuple:
   return child.returncode, reason
 
 
-def _kill_client_tree(child, client_pid: int) -> None:
+def _kill_client_tree(child, client_pid: int, client_starttime: int | None) -> None:
   _signal_group(child.pid, signal.SIGKILL)
-  try:
-    os.kill(client_pid, signal.SIGKILL)
-  except (ProcessLookupError, PermissionError):
-    pass
+  if client_starttime is not None and _proc_starttime(client_pid) == client_starttime:
+    try:
+      os.kill(client_pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+      pass
   try:
     child.wait(timeout=3)
   except subprocess.TimeoutExpired:
@@ -714,7 +758,14 @@ def main() -> None:
         sleep_or_stop(POLL_S, stop)
         continue
 
-      bt = bt_mode_enabled()
+      bt = read_bt_mode()
+      if bt is None:
+        problem = "MuseGadgetBtAudioEnabled could not be read; waiting rather than launching on the comma's hardware"
+        if problem != last_problem:
+          cloudlog.warning("musegadgetwakewordd: waiting: %s", problem)
+          last_problem = problem
+        sleep_or_stop(POLL_S, stop)
+        continue
       bt_addr = None
       if bt:
         problem, bt_addr, wait_s = bt_gate.check(stop)
