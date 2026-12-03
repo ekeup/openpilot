@@ -330,6 +330,62 @@ class MuseBtDeviceBigButton(BigButton):
     self.refresh()
 
 
+class MuseBtConnectBigButton(BigButton):
+  # Connect action for the car's Bluetooth hands-free link -- the
+  # one device Muse audio may use. Pairing lives in the
+  # sunnypilot settings root; this button only re-establishes the
+  # link to the already-paired car from the menu, for the times
+  # the car's own auto-connect does not fire (the gate then sees
+  # the ready device and Muse audio comes up on its own).
+  # Connecting a Bluetooth device exists solely in the comma's
+  # own menus (Erik, 2026-12-03): sunnylink.ai gets the Muse
+  # toggles and read-only status, never a connect action.
+  # refresh() stays cheap (pin file + the supervisor's cached
+  # status, same sources as the status buttons below); the
+  # bluetoothctl enumeration and connect happen press-time only,
+  # and the connect runs detached so the UI never blocks waiting
+  # on the car's answer.
+  def __init__(self):
+    super().__init__(tr("car bluetooth"), "")
+    self.refresh()
+
+  def refresh(self):
+    pin = _muse_bt_pin()
+    if pin and not _BDADDR_RE.match(pin):
+      self.set_value("invalid pin")
+      return
+    if not pin:
+      self.set_value("no device pinned")
+      return
+    status = _muse_status()
+    if status is None:
+      self.set_value("unknown")
+    elif not status.get("bt_mode"):
+      self.set_value("bt audio off")
+    elif status.get("bt_device") == pin:
+      self.set_value("connected")
+    else:
+      self.set_value("not connected")
+
+  def _handle_mouse_release(self, mouse_pos: MousePos):
+    super()._handle_mouse_release(mouse_pos)
+    target = _muse_bt_pin()
+    if target and not _BDADDR_RE.match(target):
+      return  # an invalid pin fails closed here too: never connect on a guess
+    if not target:
+      paired = _muse_paired_devices()
+      if paired is None or len(paired) != 1:
+        return  # no pin and no unambiguous target; choosing is the picker's job
+      target = paired[0]
+    try:
+      subprocess.Popen(["bluetoothctl", "connect", target],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True)
+    except OSError:
+      pass
+    self.refresh()
+
+
 class MuseStatusBigButton(BigButton):
   # Read-only status line (Erik's confirmed Muse section spec):
   # kind is "pairing" (the gadget's pairing.json exists -- its
@@ -423,6 +479,7 @@ class SunnylinkLayoutMici(NavScroller):
                                            toggle_callback=self._muse_bt_audio_toggle_callback)
     self._muse_wake_sensitivity_btn = MuseWakeSensitivityBigButton()
     self._muse_bt_device_btn = MuseBtDeviceBigButton()
+    self._muse_bt_connect_btn = MuseBtConnectBigButton()
     self._muse_pairing_status = MuseStatusBigButton("pairing")
     self._muse_listener_status = MuseStatusBigButton("listener")
     self._muse_bt_status = MuseStatusBigButton("bt")
@@ -438,6 +495,7 @@ class SunnylinkLayoutMici(NavScroller):
       self._muse_bt_audio_toggle,
       self._muse_wake_sensitivity_btn,
       self._muse_bt_device_btn,
+      self._muse_bt_connect_btn,
       self._muse_pairing_status,
       self._muse_listener_status,
       self._muse_bt_status,
@@ -469,6 +527,7 @@ class SunnylinkLayoutMici(NavScroller):
     self._muse_bt_audio_toggle.set_checked(bool(ui_state.params.get("MuseGadgetBtAudioEnabled")))
     self._muse_wake_sensitivity_btn.refresh()
     self._muse_bt_device_btn.refresh()
+    self._muse_bt_connect_btn.refresh()
     self._muse_pairing_status.refresh()
     self._muse_listener_status.refresh()
     self._muse_bt_status.refresh()

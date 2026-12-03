@@ -65,3 +65,42 @@ sections:
   - key: LanguageSetting
     widget: info
     title: Language
+- id: muse
+  title: Muse
+  description: Muse Gadget services on this device. The same switches live in the comma's own sunnylink menu;
+    pairing and connecting Bluetooth devices happen only in the comma's menus, never from here.
+  items:
+  - key: BluetoothEnabled
+    widget: toggle
+    title: Bluetooth Radio
+    description: The comma's Bluetooth radio. Required for Muse Bluetooth audio; pairing a device is done
+      on the comma itself.
+    enablement:
+    - $ref: '#/macros/offroad'
+  - key: MuseGadgetEnabled
+    widget: toggle
+    title: Muse Gadget
+    description: Runs the Muse Gadget service on this device.
+    enablement:
+    - $ref: '#/macros/offroad'
+  - key: MuseGadgetWakeWordEnabled
+    widget: toggle
+    title: Muse Wake Word
+    description: Listen for the Muse wake word and start a Muse voice call on detection. Requires Muse
+      Gadget to be enabled.
+    enablement:
+    - $ref: '#/macros/offroad'
+  - key: MuseGadgetBtAudioEnabled
+    widget: toggle
+    title: Muse Bluetooth Audio
+    description: Route Muse Gadget audio only through Bluetooth devices (the car's hands-free system). The
+      comma's own mic and speaker stay with the comma; with no Bluetooth device connected the gadget has no
+      audio.
+    enablement:
+    - $ref: '#/macros/offroad'
+  - key: MuseGadgetStatus
+    widget: info
+    title: Muse Status
+    description: Last status reported by the Muse supervisor on this device (listener and Bluetooth audio
+      state). Updates while the wake-word feature is on.
+    blocked: true

@@ -245,6 +245,13 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // device is connected: no device, no audio, never the codec.
     {"MuseGadgetBtAudioEnabled", {PERSISTENT, BOOL, "0"}},
 
+    // Muse Gadget status: written by musegadgetwakewordd next to
+    // its status.json publish (listener state + Bluetooth audio
+    // device state, no secrets), read by the sunnylink.ai Muse
+    // section's read-only status row. Cleared at manager start
+    // so a stopped supervisor leaves no stale claim behind.
+    {"MuseGadgetStatus", {CLEAR_ON_MANAGER_START, STRING}},
+
     // Backup Manager params
     {"BackupManager_CreateBackup", {PERSISTENT, BOOL}},
     {"BackupManager_RestoreVersion", {PERSISTENT, STRING}},

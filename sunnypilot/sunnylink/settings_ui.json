@@ -539,6 +539,110 @@
               ]
             }
           ]
+        },
+        {
+          "id": "lane_position",
+          "title": "Lane Position",
+          "description": "Hold the car offset from lane centre, in inches. Changed here only while parked, so the new offset applies from the next drive; the same control in the comma's sunnylink menu adjusts it live.",
+          "items": [
+            {
+              "key": "LanePositionOffset",
+              "widget": "option",
+              "title": "Lane Position Offset",
+              "description": "Offset from lane centre. Right holds the car right of centre, left holds it left. The stored value is metres; the stops below are the same inch steps the on-device control cycles through.",
+              "options": [
+                {
+                  "value": -0.254,
+                  "label": "Left 10 in"
+                },
+                {
+                  "value": -0.2286,
+                  "label": "Left 9 in"
+                },
+                {
+                  "value": -0.2032,
+                  "label": "Left 8 in"
+                },
+                {
+                  "value": -0.17779999999999999,
+                  "label": "Left 7 in"
+                },
+                {
+                  "value": -0.15239999999999998,
+                  "label": "Left 6 in"
+                },
+                {
+                  "value": -0.127,
+                  "label": "Left 5 in"
+                },
+                {
+                  "value": -0.1016,
+                  "label": "Left 4 in"
+                },
+                {
+                  "value": -0.07619999999999999,
+                  "label": "Left 3 in"
+                },
+                {
+                  "value": -0.0508,
+                  "label": "Left 2 in"
+                },
+                {
+                  "value": -0.0254,
+                  "label": "Left 1 in"
+                },
+                {
+                  "value": 0,
+                  "label": "Centre"
+                },
+                {
+                  "value": 0.0254,
+                  "label": "Right 1 in"
+                },
+                {
+                  "value": 0.0508,
+                  "label": "Right 2 in"
+                },
+                {
+                  "value": 0.07619999999999999,
+                  "label": "Right 3 in"
+                },
+                {
+                  "value": 0.1016,
+                  "label": "Right 4 in"
+                },
+                {
+                  "value": 0.127,
+                  "label": "Right 5 in"
+                },
+                {
+                  "value": 0.15239999999999998,
+                  "label": "Right 6 in"
+                },
+                {
+                  "value": 0.17779999999999999,
+                  "label": "Right 7 in"
+                },
+                {
+                  "value": 0.2032,
+                  "label": "Right 8 in"
+                },
+                {
+                  "value": 0.2286,
+                  "label": "Right 9 in"
+                },
+                {
+                  "value": 0.254,
+                  "label": "Right 10 in"
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                }
+              ]
+            }
+          ]
         }
       ]
     },
@@ -1648,6 +1752,64 @@
               "key": "LanguageSetting",
               "widget": "info",
               "title": "Language"
+            }
+          ]
+        },
+        {
+          "id": "muse",
+          "title": "Muse",
+          "description": "Muse Gadget services on this device. The same switches live in the comma's own sunnylink menu; pairing and connecting Bluetooth devices happen only in the comma's menus, never from here.",
+          "items": [
+            {
+              "key": "BluetoothEnabled",
+              "widget": "toggle",
+              "title": "Bluetooth Radio",
+              "description": "The comma's Bluetooth radio. Required for Muse Bluetooth audio; pairing a device is done on the comma itself.",
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                }
+              ]
+            },
+            {
+              "key": "MuseGadgetEnabled",
+              "widget": "toggle",
+              "title": "Muse Gadget",
+              "description": "Runs the Muse Gadget service on this device.",
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                }
+              ]
+            },
+            {
+              "key": "MuseGadgetWakeWordEnabled",
+              "widget": "toggle",
+              "title": "Muse Wake Word",
+              "description": "Listen for the Muse wake word and start a Muse voice call on detection. Requires Muse Gadget to be enabled.",
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                }
+              ]
+            },
+            {
+              "key": "MuseGadgetBtAudioEnabled",
+              "widget": "toggle",
+              "title": "Muse Bluetooth Audio",
+              "description": "Route Muse Gadget audio only through Bluetooth devices (the car's hands-free system). The comma's own mic and speaker stay with the comma; with no Bluetooth device connected the gadget has no audio.",
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                }
+              ]
+            },
+            {
+              "key": "MuseGadgetStatus",
+              "widget": "info",
+              "blocked": true,
+              "title": "Muse Status",
+              "description": "Last status reported by the Muse supervisor on this device (listener and Bluetooth audio state). Updates while the wake-word feature is on."
             }
           ]
         }

@@ -1154,6 +1154,26 @@ def _flap_latch_wait(stop: dict, bt: bool) -> None:
 STATUS_JSON = os.path.join(WW_DIR, "status.json")
 
 
+def _status_summary(state: dict) -> str:
+  """One-line Muse status for the MuseGadgetStatus param --
+  the sunnylink.ai Muse section's read-only status row reads
+  params, not files, so the status the menu shows from
+  status.json is mirrored there. Same honesty rules as the
+  status file: only what the supervisor currently knows, and
+  the param is cleared at manager start, so a stopped
+  supervisor leaves no claim behind after a reboot."""
+  listener = state.get("listener_state") or ("armed" if state.get("listener_running") else "off")
+  if not state.get("bt_mode"):
+    bt = "bluetooth audio off"
+  elif state.get("bt_device"):
+    bt = f"bluetooth device {state['bt_device']}"
+  elif state.get("bt_problem"):
+    bt = ("bluetooth waiting: " + str(state["bt_problem"]))[:96]
+  else:
+    bt = "bluetooth waiting"
+  return f"listener {listener} · {bt}"
+
+
 def _publish_status(state: dict, cache: dict) -> None:
   """Publish the Muse status the sunnylink menu displays
   (read-only status lines: listener armed, Bluetooth device).
@@ -1174,6 +1194,10 @@ def _publish_status(state: dict, cache: dict) -> None:
     cache["snapshot"] = snapshot
     cache["at"] = now
   except OSError:
+    pass
+  try:
+    Params().put("MuseGadgetStatus", _status_summary(state))
+  except Exception:  # noqa: BLE001
     pass
 
 

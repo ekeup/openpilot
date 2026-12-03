@@ -745,6 +745,18 @@
     "title": "Muse Gadget Bluetooth Audio",
     "description": "Route Muse Gadget audio only through Bluetooth devices (the car's hands-free system). The comma's own mic and speaker stay with the comma; with no Bluetooth device connected the gadget has no audio."
   },
+  "MuseGadgetStatus": {
+    "title": "Muse Gadget Status",
+    "description": "Read-only status reported by the Muse supervisor: the wake-word listener state and the Bluetooth audio device state. Updates while the wake-word feature is on."
+  },
+  "MuseGadgetWakeSensitivity": {
+    "title": "Muse Gadget Wake Sensitivity",
+    "description": "Wake-word detector sensitivity preset: low, default or high."
+  },
+  "MuseGadgetWakeWordEnabled": {
+    "title": "Muse Gadget Wake Word",
+    "description": "Listen for the Muse wake word and start a Muse voice call on detection. Requires Muse Gadget to be enabled."
+  },
   "NetworkMetered": {
     "title": "Network Usage",
     "description": "",
