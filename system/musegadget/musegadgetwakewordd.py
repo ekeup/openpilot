@@ -1176,7 +1176,11 @@ def _status_summary(state: dict) -> str:
     bt = ("bluetooth waiting: " + str(state["bt_problem"]))[:96]
   else:
     bt = "bluetooth waiting"
-  return f"listener {listener} · {bt}"
+  # Structural backstop for the masking above: the problem
+  # strings are fixed literals today, but no full Bluetooth
+  # address may ever ride this string to the cloud, whoever
+  # composes the problem text tomorrow.
+  return re.sub(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", "…", f"listener {listener} · {bt}")
 
 
 def _publish_status(state: dict, cache: dict) -> None:

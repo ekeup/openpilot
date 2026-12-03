@@ -355,6 +355,7 @@ class MuseBtConnectBigButton(BigButton):
     # debounce and the "connecting..." state for the step's size.
     self._last_press = float("-inf")
     self._proc = None
+    self._proc_started = 0.0
     self.refresh()
 
   def refresh(self):
@@ -372,10 +373,13 @@ class MuseBtConnectBigButton(BigButton):
       self.set_value("bt audio off")
     elif (status.get("bt_device") or "").upper() == pin:
       self.set_value("connected")
-    elif time.monotonic() - self._last_press < 25:
+    elif time.monotonic() - self._last_press < 25 and not (self._proc is not None and self._proc.poll() not in (None, 0)):
       # Longer than the press debounce: the supervisor's next
       # gate poll plus a throttled status publish can take a
       # while to catch up with a connect that already worked.
+      # A connect child that already exited non-zero (car
+      # absent, radio off) ends the claim at once instead of
+      # showing "connecting..." for the full window.
       self.set_value("connecting...")
     else:
       self.set_value("not connected")
@@ -386,17 +390,21 @@ class MuseBtConnectBigButton(BigButton):
     if not target or not _BDADDR_RE.match(target):
       return  # no pin, or an invalid one: never connect on a guess
     if self._proc is not None and self._proc.poll() is None:
-      return  # a connect to an absent car can outlive the debounce; don't stack another
+      if time.monotonic() - self._proc_started < 60:
+        return  # a connect to an absent car can outlive the debounce; don't stack another
+      self._proc.kill()  # a connect hanging past a minute is wedged; clear it for this press
+      self._proc.poll()
     now = time.monotonic()
     if now - self._last_press < 10:
       return  # one connect attempt at a time; bluetoothctl stacks otherwise
-    self._last_press = now
     try:
       self._proc = subprocess.Popen(["/usr/bin/bluetoothctl", "connect", target],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     start_new_session=True)
     except OSError:
-      pass
+      return  # nothing launched: no press timestamp, no "connecting..." claim
+    self._last_press = now
+    self._proc_started = now
     self.refresh()
 
 
