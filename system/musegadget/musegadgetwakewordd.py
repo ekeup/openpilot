@@ -1161,12 +1161,17 @@ def _status_summary(state: dict) -> str:
   status.json is mirrored there. Same honesty rules as the
   status file: only what the supervisor currently knows, and
   the param is cleared at manager start, so a stopped
-  supervisor leaves no claim behind after a reboot."""
+  supervisor leaves no claim behind after a reboot. Unlike
+  status.json (which never leaves the device), this string is
+  synced to Erik's sunnylink account, so the Bluetooth device
+  is identified by its last two octets only -- enough to tell
+  "the car" from "some other device", without publishing the
+  car's full MAC."""
   listener = state.get("listener_state") or ("armed" if state.get("listener_running") else "off")
   if not state.get("bt_mode"):
     bt = "bluetooth audio off"
   elif state.get("bt_device"):
-    bt = f"bluetooth device {state['bt_device']}"
+    bt = f"bluetooth device …{str(state['bt_device'])[-5:]}"
   elif state.get("bt_problem"):
     bt = ("bluetooth waiting: " + str(state["bt_problem"]))[:96]
   else:
@@ -1195,10 +1200,20 @@ def _publish_status(state: dict, cache: dict) -> None:
     cache["at"] = now
   except OSError:
     pass
-  try:
-    Params().put("MuseGadgetStatus", _status_summary(state))
-  except Exception:  # noqa: BLE001
-    pass
+  # The param mirror rides the file publish's throttle and is
+  # written only when the summary actually changed: this
+  # function is called from heartbeat paths, and an unconditional
+  # put would fsync /data on every call (including the calls
+  # where the file write just failed and the throttle did not
+  # advance). cache["summary"] is set only on a successful put,
+  # so a failed write is retried on the next publish.
+  summary = _status_summary(state)
+  if summary != cache.get("summary"):
+    try:
+      Params().put("MuseGadgetStatus", summary)
+      cache["summary"] = summary
+    except Exception:  # noqa: BLE001
+      pass
 
 
 def _status_state(bt: bool | None, bt_addr: str | None, bt_problem: str | None, listener_running: bool,
@@ -1637,6 +1652,16 @@ def main() -> None:
       cloudlog.exception("musegadgetwakewordd: supervisor error; backing off")
       fast_exits += 1
       sleep_or_stop(min(MAX_BACKOFF_S, POLL_S * 2 ** fast_exits), stop)
+
+  # A clean stop (feature toggled off, manager shutdown) must
+  # not leave the last summary standing in MuseGadgetStatus:
+  # the sunnylink.ai status row would keep reading it as the
+  # current state. The param is also cleared at manager start,
+  # so this covers the feature-off case, not just reboots.
+  try:
+    Params().remove("MuseGadgetStatus")
+  except Exception:  # noqa: BLE001
+    pass
 
   sys.exit(0)
 

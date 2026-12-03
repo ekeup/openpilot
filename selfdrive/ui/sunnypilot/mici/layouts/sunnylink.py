@@ -342,11 +342,15 @@ class MuseBtConnectBigButton(BigButton):
   # toggles and read-only status, never a connect action.
   # refresh() stays cheap (pin file + the supervisor's cached
   # status, same sources as the status buttons below); the
-  # bluetoothctl enumeration and connect happen press-time only,
-  # and the connect runs detached so the UI never blocks waiting
-  # on the car's answer.
+  # connect itself happens press-time only and runs detached,
+  # so the UI never blocks waiting on the car's answer. There
+  # is deliberately no no-pin connect path: connecting an
+  # arbitrary paired device would feed the gate's "auto" mode
+  # and contradict car-first pinning -- with no pin, the press
+  # does nothing and choosing a device is the picker's job.
   def __init__(self):
     super().__init__(tr("car bluetooth"), "")
+    self._last_press = 0.0
     self.refresh()
 
   def refresh(self):
@@ -362,21 +366,22 @@ class MuseBtConnectBigButton(BigButton):
       self.set_value("unknown")
     elif not status.get("bt_mode"):
       self.set_value("bt audio off")
-    elif status.get("bt_device") == pin:
+    elif (status.get("bt_device") or "").upper() == pin:
       self.set_value("connected")
+    elif time.time() - self._last_press < 10:
+      self.set_value("connecting...")
     else:
       self.set_value("not connected")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)
     target = _muse_bt_pin()
-    if target and not _BDADDR_RE.match(target):
-      return  # an invalid pin fails closed here too: never connect on a guess
-    if not target:
-      paired = _muse_paired_devices()
-      if paired is None or len(paired) != 1:
-        return  # no pin and no unambiguous target; choosing is the picker's job
-      target = paired[0]
+    if not target or not _BDADDR_RE.match(target):
+      return  # no pin, or an invalid one: never connect on a guess
+    now = time.time()
+    if now - self._last_press < 10:
+      return  # one connect attempt at a time; bluetoothctl stacks otherwise
+    self._last_press = now
     try:
       subprocess.Popen(["bluetoothctl", "connect", target],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

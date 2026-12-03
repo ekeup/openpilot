@@ -1758,7 +1758,7 @@
         {
           "id": "muse",
           "title": "Muse",
-          "description": "Muse Gadget services on this device. The same switches live in the comma's own sunnylink menu; pairing and connecting Bluetooth devices happen only in the comma's menus, never from here.",
+          "description": "Muse Gadget services on this device. Pairing and connecting Bluetooth devices happen only in the comma's own menus, never from here.",
           "items": [
             {
               "key": "BluetoothEnabled",

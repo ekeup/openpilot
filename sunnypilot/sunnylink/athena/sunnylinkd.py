@@ -55,6 +55,7 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  "MuseGadgetStatus",      # Device-managed Muse supervisor status (read-only on sunnylink.ai)
 }
 
 

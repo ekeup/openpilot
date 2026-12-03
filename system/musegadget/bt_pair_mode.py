@@ -78,7 +78,11 @@ def _pin_first_pairing(before: set | None) -> None:
   """Write the device pin for a first successful pairing (see
   the module docstring). Best-effort throughout: a pin failure
   leaves the gate in its unpinned mode, never a broken state,
-  and the picker in the sunnylink menu can pin manually."""
+  and the picker in the sunnylink menu can pin manually. The
+  write is create-if-absent (a unique tmp file, fsynced, then
+  hard-linked into place): if the picker wrote a pin while the
+  pairing window was open, that pin wins and this one is
+  discarded -- an existing pin is never overwritten here."""
   try:
     if before is None or os.path.exists(DEVICE_TXT):
       return
@@ -88,10 +92,20 @@ def _pin_first_pairing(before: set | None) -> None:
     new = after - before
     if len(new) != 1:
       return
-    tmp = DEVICE_TXT + ".tmp"
-    with open(tmp, "w") as f:
-      f.write(next(iter(new)) + "\n")
-    os.replace(tmp, DEVICE_TXT)
+    tmp = f"{DEVICE_TXT}.tmp-{os.getpid()}"
+    try:
+      with open(tmp, "w") as f:
+        f.write(next(iter(new)) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+      os.link(tmp, DEVICE_TXT)
+    except FileExistsError:
+      pass
+    finally:
+      try:
+        os.unlink(tmp)
+      except OSError:
+        pass
   except OSError:
     pass
 
