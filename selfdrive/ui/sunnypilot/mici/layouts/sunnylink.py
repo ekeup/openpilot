@@ -350,7 +350,11 @@ class MuseBtConnectBigButton(BigButton):
   # does nothing and choosing a device is the picker's job.
   def __init__(self):
     super().__init__(tr("car bluetooth"), "")
-    self._last_press = 0.0
+    # Monotonic, never wall time: the comma's clock steps when
+    # GPS/NTP sets it, and a backward step would stick both the
+    # debounce and the "connecting..." state for the step's size.
+    self._last_press = float("-inf")
+    self._proc = None
     self.refresh()
 
   def refresh(self):
@@ -368,7 +372,10 @@ class MuseBtConnectBigButton(BigButton):
       self.set_value("bt audio off")
     elif (status.get("bt_device") or "").upper() == pin:
       self.set_value("connected")
-    elif time.time() - self._last_press < 10:
+    elif time.monotonic() - self._last_press < 25:
+      # Longer than the press debounce: the supervisor's next
+      # gate poll plus a throttled status publish can take a
+      # while to catch up with a connect that already worked.
       self.set_value("connecting...")
     else:
       self.set_value("not connected")
@@ -378,14 +385,16 @@ class MuseBtConnectBigButton(BigButton):
     target = _muse_bt_pin()
     if not target or not _BDADDR_RE.match(target):
       return  # no pin, or an invalid one: never connect on a guess
-    now = time.time()
+    if self._proc is not None and self._proc.poll() is None:
+      return  # a connect to an absent car can outlive the debounce; don't stack another
+    now = time.monotonic()
     if now - self._last_press < 10:
       return  # one connect attempt at a time; bluetoothctl stacks otherwise
     self._last_press = now
     try:
-      subprocess.Popen(["bluetoothctl", "connect", target],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       start_new_session=True)
+      self._proc = subprocess.Popen(["/usr/bin/bluetoothctl", "connect", target],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
     except OSError:
       pass
     self.refresh()
