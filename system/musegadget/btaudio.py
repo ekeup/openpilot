@@ -80,6 +80,7 @@ EXCHANGE_MTU = "256"
 BDADDR_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 _APLAY_DEV_RE = re.compile(r"^bluealsa:DEV=([0-9A-Fa-f:]{17}),PROFILE=(\w+),")
 _APLAY_DIR_RE = re.compile(r"^\s*(?:playback|capture),.*?\b(\d+)\s*Hz\b")
+_APLAY_HZ_RE = re.compile(r"\b(\d+)\s*Hz\b")
 
 
 def _run(argv: list, timeout: float = 15.0, combine: bool = True) -> tuple:
@@ -198,7 +199,14 @@ def read_device_pin() -> tuple:
 def bt_audio_devices(timeout: float = 3.0) -> dict | None:
   """{address: sampling Hz} for HFP (PROFILE=sco) PCMs bluealsa
   currently lists, or None when bluealsa cannot be queried at all.
-  A device whose codec is not yet selected lists at 0 Hz."""
+  A device whose codec is not yet selected lists at 0 Hz.
+
+  bluealsa-aplay -L prints each PCM in one of two shapes: the
+  rate on the direction line ("playback, ... 8000 Hz"), or, as
+  newer bluealsa does, split across a name line (ending in the
+  direction) and a codec line ("SCO (CVSD): ... 8000 Hz"). Both
+  are accepted: the first rate found after a sco DEV line is
+  that PCM's rate."""
   rc, out = _run(["bluealsa-aplay", "-L"], timeout=timeout)
   if rc != 0:
     return None
@@ -213,6 +221,14 @@ def bt_audio_devices(timeout: float = 3.0) -> dict | None:
     if m and pending is not None:
       devices[pending[0]] = int(m.group(1))
       pending = None
+      continue
+    if pending is not None:
+      # Two-line format: the name line carries no rate, the codec
+      # line that follows it does. Take the rate from there.
+      m = _APLAY_HZ_RE.search(line)
+      if m:
+        devices[pending[0]] = int(m.group(1))
+        pending = None
   return devices
 
 
