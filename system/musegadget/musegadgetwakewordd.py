@@ -1337,8 +1337,15 @@ def main() -> None:
           link_cache["pin"] = pin_addr
           link = btaudio.pinned_link_state(timeout=3.0)
           if link is not None:
+            # timeout=3 like the info read: _publish also runs
+            # from the child monitors' status callbacks, so a
+            # refresh must stay bounded (worst case ~6 s, once
+            # per throttle period, and only in the brief
+            # paired-but-untrusted window does the trust half
+            # run at all). The 60 s retry throttle in
+            # ensure_pinned_trusted re-tries a slow attempt.
             trusted = btaudio.ensure_pinned_trusted(
-              link, addr=pin_addr, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
+              link, addr=pin_addr, timeout=3.0, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
             if trusted is not None:
               link = (link[0], link[1], trusted)
           link_cache["state"] = link
@@ -1357,6 +1364,15 @@ def main() -> None:
     wait here leaves the feature DISARMED; nothing in this
     function launches anything."""
     nonlocal fast_exits, flap_exits
+    if reason == "user-off":
+      # The monitor stopped the role for the user's off tap.
+      # Named explicitly, not left to the flag check below:
+      # if the user already tapped back on, the flag is clear
+      # by the time this runs, and the exit is still not a
+      # fault class.
+      fast_exits = 0
+      flap_exits = 0
+      return
     if btaudio is not None and btaudio.user_off():
       # The backstop for every exit path the caller-side
       # checks did not intercept (a fast-exit backoff, the

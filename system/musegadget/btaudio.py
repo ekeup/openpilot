@@ -304,7 +304,8 @@ def pinned_link_state(timeout: float = 5.0) -> tuple | None:
           fields.get("Trusted", False))
 
 
-def ensure_pinned_trusted(state: tuple | None = None, addr: str | None = None, log=print) -> bool | None:
+def ensure_pinned_trusted(state: tuple | None = None, addr: str | None = None, log=print,
+                          timeout: float = 10) -> bool | None:
   """Make the pinned device Trusted, automatically: after the
   Dec 7 pairing, the car's service connections were rejected
   until Trusted was set by hand over SSH, and Erik does not
@@ -340,7 +341,7 @@ def ensure_pinned_trusted(state: tuple | None = None, addr: str | None = None, l
     return trusted
   _trust_attempt["addr"] = pin_addr
   _trust_attempt["at"] = now
-  rc, out = _run(["bluetoothctl", "trust", pin_addr], timeout=10)
+  rc, out = _run(["bluetoothctl", "trust", pin_addr], timeout=timeout)
   now_trusted = rc == 0 and "trust succeeded" in out
   log(f"btaudio: pinned device {pin_addr} was paired but not trusted; "
       f"auto-trust {'applied' if now_trusted else 'FAILED'} "
