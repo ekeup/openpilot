@@ -304,7 +304,7 @@ def pinned_link_state(timeout: float = 5.0) -> tuple | None:
           fields.get("Trusted", False))
 
 
-def ensure_pinned_trusted(state: tuple | None = None, log=print) -> bool | None:
+def ensure_pinned_trusted(state: tuple | None = None, addr: str | None = None, log=print) -> bool | None:
   """Make the pinned device Trusted, automatically: after the
   Dec 7 pairing, the car's service connections were rejected
   until Trusted was set by hand over SSH, and Erik does not
@@ -318,7 +318,8 @@ def ensure_pinned_trusted(state: tuple | None = None, log=print) -> bool | None:
   is retried at most once a minute, not once per caller poll,
   and each attempt is logged once. `state` lets a caller that
   just read pinned_link_state() pass it in, so a poll cycle
-  costs one `bluetoothctl info`, not two."""
+  costs one `bluetoothctl info`, not two; `addr` lets that
+  caller pass the address its state describes."""
   if state is None:
     state = pinned_link_state()
   if state is None:
@@ -326,9 +327,14 @@ def ensure_pinned_trusted(state: tuple | None = None, log=print) -> bool | None:
   _connected, paired, trusted = state
   if trusted or not paired:
     return trusted
-  pin_state, pin_addr = read_device_pin()
-  if pin_state != "ok":
-    return trusted
+  if addr is None:
+    pin_state, addr = read_device_pin()
+    if pin_state != "ok":
+      return trusted
+  # A caller that already read the pin (the supervisor's
+  # publish path) passes it through, so the state acted on and
+  # the address trusted come from the same read.
+  pin_addr = addr
   now = time.monotonic()
   if _trust_attempt["addr"] == pin_addr and now - _trust_attempt["at"] < TRUST_RETRY_S:
     return trusted

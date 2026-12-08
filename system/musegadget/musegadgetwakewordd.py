@@ -849,6 +849,16 @@ def run_child(env: dict, stop: dict, bt_addr: str | None = None, status_cb=None,
         now = time.monotonic()
         if now >= next_param_check:
           next_param_check = now + PARAM_CHECK_S
+          # The user's car-link off switch ends a running
+          # session on its own, link up or not: the flag is a
+          # file (an exact read, not a param), so one read is
+          # authoritative -- unlike the mode check below, which
+          # needs two.
+          if launched_bt and btaudio is not None and btaudio.user_off():
+            cloudlog.info("musegadgetwakewordd: the user turned the car link off; stopping the voice client")
+            _stop_child(child, stop)
+            reason = "user-off"
+            break
           # Tolerant read (the launched mode is the fallback) and
           # two consecutive disagreeing reads: a transient bad
           # read must never flip a Bluetooth child back to the
@@ -1013,6 +1023,13 @@ def run_detector(env: dict, stop: dict, status_cb=None) -> tuple:
         now = time.monotonic()
         if now >= next_param_check:
           next_param_check = now + PARAM_CHECK_S
+          # The user's car-link off switch ends the detector
+          # too, link up or not (same rule as the call client).
+          if btaudio is not None and btaudio.user_off():
+            cloudlog.info("musegadgetwakewordd: the user turned the car link off; stopping the detector")
+            _stop_child(child, stop)
+            reason = "user-off"
+            break
           # Tolerant read with the launched mode (Bluetooth) as
           # the fallback, two consecutive disagreeing reads --
           # the same rule as the call client: a transient bad
@@ -1270,7 +1287,7 @@ def main() -> None:
   suspect_calls: list = []  # wake-admitted calls that ended almost immediately
 
   canary = {"at": 0.0, "holders": []}
-  link_cache = {"at": 0.0, "state": None}
+  link_cache = {"at": 0.0, "state": None, "pin": None}
 
   def _publish(bt_v, addr, problem, running, listener_state=None) -> None:
     """_publish_status with the playback canary folded in: in
@@ -1308,12 +1325,20 @@ def main() -> None:
       state["bt_user_off"] = btaudio.user_off()
       if bt_v:
         now = time.monotonic()
-        if now - link_cache["at"] >= 10:
+        pin_state, pin_addr = btaudio.read_device_pin()
+        if pin_state != "ok":
+          pin_addr = None
+        # The pin is re-read every publish (a file read, cheap)
+        # so a pin change from the picker invalidates the cache
+        # at once instead of serving the old device's state for
+        # up to a throttle period.
+        if now - link_cache["at"] >= 10 or link_cache["pin"] != pin_addr:
           link_cache["at"] = now
-          link = btaudio.pinned_link_state()
+          link_cache["pin"] = pin_addr
+          link = btaudio.pinned_link_state(timeout=3.0)
           if link is not None:
             trusted = btaudio.ensure_pinned_trusted(
-              link, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
+              link, addr=pin_addr, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
             if trusted is not None:
               link = (link[0], link[1], trusted)
           link_cache["state"] = link
@@ -1332,6 +1357,14 @@ def main() -> None:
     wait here leaves the feature DISARMED; nothing in this
     function launches anything."""
     nonlocal fast_exits, flap_exits
+    if btaudio is not None and btaudio.user_off():
+      # The backstop for every exit path the caller-side
+      # checks did not intercept (a fast-exit backoff, the
+      # SCO-flap latch): while the user's off flag stands, an
+      # exit is the toggle's consequence, never a fault class
+      # -- no backoff, no latch. The outer loop's user-off
+      # wait owns the state.
+      return
     if reason == "mode-flip":
       fast_exits = 0
       flap_exits = 0
@@ -1451,11 +1484,17 @@ def main() -> None:
     _publish(True, None, None, False, "starting")
     if stop["requested"]:
       return
-    if reason == "device-lost" and btaudio is not None and btaudio.user_off():
+    if reason in ("device-lost", "user-off") and btaudio is not None and btaudio.user_off():
       # The user turned the car link off mid-listen: the
-      # device loss is the toggle working, not a flap. No
+      # device loss (or the monitor stopping the detector for
+      # the flag) is the toggle working, not a flap. No
       # classification, no latch accounting -- the outer
       # loop's user-off wait owns the state from here.
+      return
+    if reason == "wake" and btaudio is not None and btaudio.user_off():
+      # The user turned the link off between the wake and the
+      # re-gate: no re-gate (its failure would read as a
+      # device problem), no suspect accounting, no call.
       return
     if reason == "wake":
       # Re-gate before the call role: the detector may have been
@@ -1493,7 +1532,7 @@ def main() -> None:
       cloudlog.info("musegadgetwakewordd: wake-admitted call ended: rc=%s reason=%s after %.1fs", rc, reason, ran)
       if stop["requested"]:
         return
-      if reason == "device-lost" and btaudio is not None and btaudio.user_off():
+      if reason in ("device-lost", "user-off") and btaudio is not None and btaudio.user_off():
         # Same as the detector's case above: the user hung
         # the link up on purpose; not device loss, no flap
         # accounting.
@@ -1522,6 +1561,10 @@ def main() -> None:
       # speakers and enter the comma mic; an immediate detector
       # relaunch risks a self-wake loop.
       sleep_or_stop(REARM_COOLDOWN_S, stop)
+      return
+    if reason == "unconfirmed" and btaudio is not None and btaudio.user_off():
+      # As with the wake path: the user's off tap ends the
+      # session without false-wake accounting or a latch.
       return
     if reason == "unconfirmed":
       now = time.monotonic()

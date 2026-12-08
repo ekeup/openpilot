@@ -236,8 +236,11 @@ def _trust_pinned_pairing(before: set | None) -> None:
   ensure_pinned_trusted); doing it here as well closes the
   window between the bond landing and that poll. Only the
   pinned address is ever trusted, and only when it is the one
-  new device this window paired. Best-effort throughout: a
-  failure here leaves the gate's auto-trust to catch it."""
+  new device this window paired. A device already paired
+  before the window (re-authorized rather than newly bonded)
+  is not seen by the diff and is left to the gate poll.
+  Best-effort throughout: a failure here leaves the gate's
+  auto-trust to catch it."""
   try:
     if before is None:
       return

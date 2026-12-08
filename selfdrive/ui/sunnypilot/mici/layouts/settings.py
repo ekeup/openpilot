@@ -6,11 +6,11 @@ See the LICENSE.md file in the root directory for more details.
 """
 import json
 import os
-import re
 import subprocess
 import time
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.system.musegadget import btaudio
 from openpilot.selfdrive.ui.mici.layouts.settings import settings as OP
 from openpilot.selfdrive.ui.mici.layouts.settings.settings import SettingsBigButton
 from openpilot.selfdrive.ui.mici.layouts.settings.device import DeviceLayoutMici
@@ -24,28 +24,30 @@ from openpilot.system.ui.lib.multilang import tr
 
 BT_PAIR_MODE_SCRIPT = os.path.join(BASEDIR, "system/musegadget/bt_pair_mode.py")
 
-BT_DEVICE_TXT = "/data/musegadget/btaudio/device.txt"
-BT_USER_OFF_TXT = "/data/musegadget/btaudio/user_off"
 MUSE_STATUS_JSON = "/data/musegadget/wakeword/status.json"
-
-_BDADDR_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
 ICON_SIZE = 70
 BIG_ICON_SIZE = 110
 
 
-def _bt_pin() -> str:
-  """The pinned Bluetooth audio device address from the pin
-  file the supervisor's gate reads (btaudio.read_device_pin),
-  or "" when unpinned."""
-  try:
-    with open(BT_DEVICE_TXT) as f:
-      return f.read().strip().upper()
-  except OSError:
-    return ""
+_bt_pin_cache = {"at": 0.0, "state": "absent", "addr": None}
 
 
-_bt_status_cache = {"at": 0.0, "data": None}
+def _bt_pin():
+  """(state, address) from btaudio.read_device_pin -- the
+  pin file's single reader, so this panel validates exactly
+  what the supervisor's gate validates. Cached for a second:
+  refresh() runs on the panel's update cadence, and the pin
+  changes only from the sunnylink picker."""
+  now = time.monotonic()
+  if now - _bt_pin_cache["at"] < 1.0:
+    return _bt_pin_cache["state"], _bt_pin_cache["addr"]
+  state, addr = btaudio.read_device_pin()
+  _bt_pin_cache.update(at=now, state=state, addr=addr)
+  return state, addr
+
+
+_bt_status_cache = {"at": 0.0, "data": None, "mtime": 0.0}
 
 
 def _bt_status():
@@ -53,13 +55,17 @@ def _bt_status():
   (this panel refreshes often; the file changes rarely). None
   when the file is missing, unparseable, or older than 30 s --
   a stale status reads "unknown", never a guessed state. Same
-  rules as the sunnylink menu's reader."""
+  rules as the sunnylink menu's reader. The file's mtime rides
+  along in the cache: the toggle's pending claim completes
+  only on a status published after its press."""
   now = time.time()
   if now - _bt_status_cache["at"] < 1.0:
     return _bt_status_cache["data"]
   data = None
+  mtime = 0.0
   try:
-    if now - os.path.getmtime(MUSE_STATUS_JSON) < 30:
+    mtime = os.path.getmtime(MUSE_STATUS_JSON)
+    if now - mtime < 30:
       with open(MUSE_STATUS_JSON) as f:
         parsed = json.load(f)
       if isinstance(parsed, dict):
@@ -68,43 +74,8 @@ def _bt_status():
     data = None
   _bt_status_cache["at"] = now
   _bt_status_cache["data"] = data
+  _bt_status_cache["mtime"] = mtime
   return data
-
-
-def _bt_link_connected(addr: str):
-  """The device's Connected state from a FRESH
-  `bluetoothctl info` read, or None when the read fails.
-  Press-time only: this shells out, and refresh() must stay
-  cheap. None means "unknown" -- the toggle never acts on a
-  guess."""
-  try:
-    out = subprocess.run(["/usr/bin/bluetoothctl", "info", addr], capture_output=True, text=True, timeout=5)
-    if out.returncode != 0:
-      return None
-    for line in out.stdout.splitlines():
-      stripped = line.strip()
-      if stripped.startswith("Connected:"):
-        return stripped.split(":", 1)[1].strip() == "yes"
-    return None
-  except (OSError, subprocess.SubprocessError):
-    return None
-
-
-def _bt_write_user_off() -> None:
-  """Set the supervisor's user-off flag atomically (tmp +
-  replace, the pin file's pattern)."""
-  os.makedirs(os.path.dirname(BT_USER_OFF_TXT), exist_ok=True)
-  tmp = BT_USER_OFF_TXT + ".tmp"
-  with open(tmp, "w") as f:
-    f.write("off\n")
-  os.replace(tmp, BT_USER_OFF_TXT)
-
-
-def _bt_clear_user_off() -> None:
-  try:
-    os.unlink(BT_USER_OFF_TXT)
-  except OSError:
-    pass
 
 
 class CarBluetoothBigButton(SettingsBigButton):
@@ -130,6 +101,11 @@ class CarBluetoothBigButton(SettingsBigButton):
   # and only this button's connect press clears it. The flag
   # is a file, so "off" survives reboots. Connect clears the
   # flag first, so the gate can pass as the link comes up.
+  # The flag leads the press decision: a press while it
+  # stands always means "back on" -- if the car re-linked
+  # itself in the meantime, the label says "connected (muse
+  # off)" rather than "off", and the press just clears the
+  # flag.
   #
   # There is deliberately no no-pin path: connecting an
   # arbitrary paired device would feed the gate's "auto" mode
@@ -147,45 +123,60 @@ class CarBluetoothBigButton(SettingsBigButton):
     self._proc = None
     self._proc_started = 0.0
     self._op = None  # "connect" | "disconnect" | None
+    # Wall time of the press, compared against the status
+    # file's mtime: a claim completes only on a status the
+    # supervisor published after the press (see _op_done).
+    self._press_wall = 0.0
     self.refresh()
 
   def _op_failed(self) -> bool:
     return self._proc is not None and self._proc.poll() not in (None, 0)
 
   def _status_connected(self, status, pin: str):
-    """(connected, user_off) from a status dict. The user-off
-    flag file is the source of truth (this button writes it;
-    the supervisor republishes it as bt_user_off), so it is
-    read directly and can never lag a press. The connected
-    fallback covers an older supervisor that publishes only
-    the gate's device: that reads as connected when it is
-    the pin."""
-    user_off = os.path.exists(BT_USER_OFF_TXT)
+    """(connected, user_off). user_off is the flag file's
+    state, read through btaudio -- the file is the source of
+    truth this button writes, and the supervisor's
+    republished copy only lags it, so the status value is
+    never consulted for it. connected is the supervisor's
+    bt_connected when the key is present: a published null
+    means its info read failed, which is UNKNOWN, not
+    not-connected. The bt_device fallback applies only when
+    the key is absent entirely (an older supervisor): that
+    reads as connected when the gate's device is the pin."""
+    user_off = btaudio.user_off()
     if status is None:
       return None, user_off
-    user_off = user_off or bool(status.get("bt_user_off"))
-    connected = status.get("bt_connected")
-    if connected is None:
+    if "bt_connected" in status:
+      connected = status["bt_connected"]
+    else:
       connected = (status.get("bt_device") or "").upper() == pin
     return connected, user_off
 
   def _op_done(self, status, pin: str) -> bool:
     """Whether the published state already shows what the
     in-flight press was aiming for -- the pending claim ends
-    there instead of running out its window."""
+    there instead of running out its window. Only a status
+    published AFTER the press counts: an older file can still
+    show the pre-press state (the supervisor publishes on a
+    throttle), and completing on it would claim a state the
+    press has not reached. A disconnect is done only when the
+    link is actually seen down -- the flag alone proves
+    nothing about the link."""
+    if status is None or _bt_status_cache["mtime"] < self._press_wall:
+      return False
     connected, user_off = self._status_connected(status, pin)
     if self._op == "connect":
-      return bool(connected) and not user_off
+      return connected is True and not user_off
     if self._op == "disconnect":
-      return user_off or connected is False
+      return connected is False
     return True
 
   def refresh(self):
-    pin = _bt_pin()
-    if pin and not _BDADDR_RE.match(pin):
+    pin_state, pin = _bt_pin()
+    if pin_state == "invalid":
       self.set_value("invalid pin")
       return
-    if not pin:
+    if pin_state != "ok" or not pin:
       self.set_value("no device pinned")
       return
     status = _bt_status()
@@ -201,22 +192,24 @@ class CarBluetoothBigButton(SettingsBigButton):
         # of showing a pending state for the full window.
         self.set_value("disconnecting..." if self._op == "disconnect" else "connecting...")
         return
-    if status is None:
-      self.set_value("unknown")
-      return
-    if not status.get("bt_mode"):
+    if status is not None and not status.get("bt_mode"):
       self.set_value("bt audio off")
       return
     connected, user_off = self._status_connected(status, pin)
     if user_off:
-      self.set_value("off")
+      # "off" is the Muse state; a link the car raised on
+      # its own while the flag stands is shown as what it
+      # is -- up, but not Muse's to use.
+      self.set_value("connected (muse off)" if connected is True else "off")
+    elif status is None or connected is None:
+      self.set_value("unknown")
     else:
       self.set_value("connected" if connected else "not connected")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)
-    target = _bt_pin()
-    if not target or not _BDADDR_RE.match(target):
+    pin_state, target = _bt_pin()
+    if pin_state != "ok" or not target:
       return  # no pin, or an invalid one: never toggle on a guess
     if self._proc is not None and self._proc.poll() is None:
       if time.monotonic() - self._proc_started < 60:
@@ -226,37 +219,59 @@ class CarBluetoothBigButton(SettingsBigButton):
     now = time.monotonic()
     if now - self._last_press < 10:
       return  # one op at a time; bluetoothctl stacks otherwise
-    connected = _bt_link_connected(target)
-    if connected is None:
+    # The press decides from a FRESH link-state read
+    # (btaudio.pinned_link_state), never the cached label.
+    # The read can block briefly on bluetoothctl -- the same
+    # press-time read the sunnylink device picker already
+    # does; refresh() stays cheap.
+    link = btaudio.pinned_link_state()
+    if link is None:
       return  # state unreadable: never toggle on a guess
-    was_off = os.path.exists(BT_USER_OFF_TXT)
+    connected = link[0]
+    was_off = btaudio.user_off()
+    # The flag is the user's intent and leads the decision:
+    # a press while it stands is a connect press (clearing
+    # the flag IS the press's point -- even if the car has
+    # already re-linked itself, in which case no connect
+    # command is needed at all); a press with it clear
+    # disconnects a live link, or connects an absent one.
     try:
-      if connected:
-        _bt_write_user_off()
+      if was_off:
+        btaudio.clear_user_off()
+        if connected:
+          self._op = None
+          self.refresh()
+          return  # nothing to launch: the gate re-arms on its own
+        self._proc = subprocess.Popen(["/usr/bin/bluetoothctl", "connect", target],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        self._op = "connect"
+      elif connected:
+        btaudio.set_user_off()
         self._proc = subprocess.Popen(["/usr/bin/bluetoothctl", "disconnect", target],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       start_new_session=True)
         self._op = "disconnect"
       else:
-        _bt_clear_user_off()
         self._proc = subprocess.Popen(["/usr/bin/bluetoothctl", "connect", target],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       start_new_session=True)
         self._op = "connect"
     except OSError:
-      # Nothing launched: restore the flag to its pre-press
-      # state and make no pending claim.
+      # The flag write or the launch failed: restore the flag
+      # to its pre-press state and make no pending claim.
       if was_off:
         try:
-          _bt_write_user_off()
+          btaudio.set_user_off()
         except OSError:
           pass
       else:
-        _bt_clear_user_off()
+        btaudio.clear_user_off()
       self._op = None
       return
     self._last_press = now
     self._proc_started = now
+    self._press_wall = time.time()
     self.refresh()
 
 
