@@ -330,84 +330,6 @@ class MuseBtDeviceBigButton(BigButton):
     self.refresh()
 
 
-class MuseBtConnectBigButton(BigButton):
-  # Connect action for the car's Bluetooth hands-free link -- the
-  # one device Muse audio may use. Pairing lives in the
-  # sunnypilot settings root; this button only re-establishes the
-  # link to the already-paired car from the menu, for the times
-  # the car's own auto-connect does not fire (the gate then sees
-  # the ready device and Muse audio comes up on its own).
-  # Connecting a Bluetooth device exists solely in the comma's
-  # own menus (Erik, 2026-12-03): sunnylink.ai gets the Muse
-  # toggles and read-only status, never a connect action.
-  # refresh() stays cheap (pin file + the supervisor's cached
-  # status, same sources as the status buttons below); the
-  # connect itself happens press-time only and runs detached,
-  # so the UI never blocks waiting on the car's answer. There
-  # is deliberately no no-pin connect path: connecting an
-  # arbitrary paired device would feed the gate's "auto" mode
-  # and contradict car-first pinning -- with no pin, the press
-  # does nothing and choosing a device is the picker's job.
-  def __init__(self):
-    super().__init__(tr("car bluetooth"), "")
-    # Monotonic, never wall time: the comma's clock steps when
-    # GPS/NTP sets it, and a backward step would stick both the
-    # debounce and the "connecting..." state for the step's size.
-    self._last_press = float("-inf")
-    self._proc = None
-    self._proc_started = 0.0
-    self.refresh()
-
-  def refresh(self):
-    pin = _muse_bt_pin()
-    if pin and not _BDADDR_RE.match(pin):
-      self.set_value("invalid pin")
-      return
-    if not pin:
-      self.set_value("no device pinned")
-      return
-    status = _muse_status()
-    if status is None:
-      self.set_value("unknown")
-    elif not status.get("bt_mode"):
-      self.set_value("bt audio off")
-    elif (status.get("bt_device") or "").upper() == pin:
-      self.set_value("connected")
-    elif time.monotonic() - self._last_press < 25 and not (self._proc is not None and self._proc.poll() not in (None, 0)):
-      # Longer than the press debounce: the supervisor's next
-      # gate poll plus a throttled status publish can take a
-      # while to catch up with a connect that already worked.
-      # A connect child that already exited non-zero (car
-      # absent, radio off) ends the claim at once instead of
-      # showing "connecting..." for the full window.
-      self.set_value("connecting...")
-    else:
-      self.set_value("not connected")
-
-  def _handle_mouse_release(self, mouse_pos: MousePos):
-    super()._handle_mouse_release(mouse_pos)
-    target = _muse_bt_pin()
-    if not target or not _BDADDR_RE.match(target):
-      return  # no pin, or an invalid one: never connect on a guess
-    if self._proc is not None and self._proc.poll() is None:
-      if time.monotonic() - self._proc_started < 60:
-        return  # a connect to an absent car can outlive the debounce; don't stack another
-      self._proc.kill()  # a connect hanging past a minute is wedged; clear it for this press
-      self._proc.poll()
-    now = time.monotonic()
-    if now - self._last_press < 10:
-      return  # one connect attempt at a time; bluetoothctl stacks otherwise
-    try:
-      self._proc = subprocess.Popen(["/usr/bin/bluetoothctl", "connect", target],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    start_new_session=True)
-    except OSError:
-      return  # nothing launched: no press timestamp, no "connecting..." claim
-    self._last_press = now
-    self._proc_started = now
-    self.refresh()
-
-
 class MuseStatusBigButton(BigButton):
   # Read-only status line (Erik's confirmed Muse section spec):
   # kind is "pairing" (the gadget's pairing.json exists -- its
@@ -501,7 +423,9 @@ class SunnylinkLayoutMici(NavScroller):
                                            toggle_callback=self._muse_bt_audio_toggle_callback)
     self._muse_wake_sensitivity_btn = MuseWakeSensitivityBigButton()
     self._muse_bt_device_btn = MuseBtDeviceBigButton()
-    self._muse_bt_connect_btn = MuseBtConnectBigButton()
+    # (The car-bluetooth connect toggle moved to the Settings
+    # panel, Erik 2026-12-08: Settings is where he reaches for
+    # it. The read-only bt status line below stays here.)
     self._muse_pairing_status = MuseStatusBigButton("pairing")
     self._muse_listener_status = MuseStatusBigButton("listener")
     self._muse_bt_status = MuseStatusBigButton("bt")
@@ -517,7 +441,6 @@ class SunnylinkLayoutMici(NavScroller):
       self._muse_bt_audio_toggle,
       self._muse_wake_sensitivity_btn,
       self._muse_bt_device_btn,
-      self._muse_bt_connect_btn,
       self._muse_pairing_status,
       self._muse_listener_status,
       self._muse_bt_status,
@@ -549,7 +472,6 @@ class SunnylinkLayoutMici(NavScroller):
     self._muse_bt_audio_toggle.set_checked(bool(ui_state.params.get("MuseGadgetBtAudioEnabled")))
     self._muse_wake_sensitivity_btn.refresh()
     self._muse_bt_device_btn.refresh()
-    self._muse_bt_connect_btn.refresh()
     self._muse_pairing_status.refresh()
     self._muse_listener_status.refresh()
     self._muse_bt_status.refresh()

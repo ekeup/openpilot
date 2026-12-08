@@ -32,6 +32,12 @@ This module is the shared machinery for that rule:
   a2dp-source. Idempotent, stamp-gated, read-back verified.
 - Freshness checks for the root-owned copies, so a branch update
   cannot silently leave a stale launcher running as root.
+- The pinned device's link state (bluetoothctl info), automatic
+  Trusted for the pinned device (a paired-but-untrusted car's
+  service connections are rejected by BlueZ, and setting trust
+  by hand is not a step that should exist), and the user's off
+  switch for the car link (a flag file the settings panel's
+  car-bluetooth toggle sets and clears).
 
 The /dev/snd denial itself lives in snd_guard_launch.py; this
 module never touches the comma's audio path, and nothing here runs
@@ -52,6 +58,7 @@ import time
 MUSEGADGET_DIR = "/data/musegadget"
 BT_DIR = os.path.join(MUSEGADGET_DIR, "btaudio")
 DEVICE_TXT = os.path.join(BT_DIR, "device.txt")
+USER_OFF_TXT = os.path.join(BT_DIR, "user_off")
 
 ROOT_DIR = "/data/musegadget-root"
 ROOT_MAIN_CONF = os.path.join(ROOT_DIR, "bluetooth-main.conf")
@@ -258,6 +265,110 @@ def resolve_ready_device() -> tuple:
   if devices:
     return False, None, "codec-unselected"
   return False, None, "no-device"
+
+
+# ----------------------------------------------------------------
+# Pinned-device link state, auto-trust, and the user's off switch
+
+_INFO_BOOL_KEYS = ("Connected", "Paired", "Bonded", "Trusted")
+TRUST_RETRY_S = 60.0
+_trust_attempt: dict = {"addr": None, "at": 0.0}
+
+
+def pinned_link_state(timeout: float = 5.0) -> tuple | None:
+  """(connected, paired, trusted) for the PINNED device from
+  one `bluetoothctl info` call, or None when there is no usable
+  pin or the query fails -- callers must treat None as
+  "unknown", never as "disconnected". Paired is Paired-or-
+  Bonded (BlueZ versions differ in which they print). This is
+  the adapter's own view of the link, distinct from the gate's
+  readiness check above (bluealsa says whether Muse audio can
+  flow; this says whether the car's link itself is up, and
+  whether BlueZ trusts it)."""
+  pin_state, pin_addr = read_device_pin()
+  if pin_state != "ok":
+    return None
+  rc, out = _run(["bluetoothctl", "info", pin_addr], timeout=timeout)
+  if rc != 0:
+    return None
+  fields: dict = {}
+  for line in out.splitlines():
+    stripped = line.strip()
+    for key in _INFO_BOOL_KEYS:
+      if stripped.startswith(key + ":"):
+        fields[key] = stripped.split(":", 1)[1].strip() == "yes"
+  if "Connected" not in fields:
+    return None
+  return (fields["Connected"],
+          fields.get("Paired", False) or fields.get("Bonded", False),
+          fields.get("Trusted", False))
+
+
+def ensure_pinned_trusted(state: tuple | None = None, log=print) -> bool | None:
+  """Make the pinned device Trusted, automatically: after the
+  Dec 7 pairing, the car's service connections were rejected
+  until Trusted was set by hand over SSH, and Erik does not
+  want that manual step to exist. When the pinned device is
+  paired/bonded but not trusted, set Trusted -- the pinned
+  address ONLY, never any other device -- and return the
+  resulting state; already-trusted and not-paired are no-ops.
+  Returns True/False for the pinned device's Trusted state
+  afterwards, or None when it cannot be known. Attempts are
+  throttled per address: a trust command that does not take
+  is retried at most once a minute, not once per caller poll,
+  and each attempt is logged once. `state` lets a caller that
+  just read pinned_link_state() pass it in, so a poll cycle
+  costs one `bluetoothctl info`, not two."""
+  if state is None:
+    state = pinned_link_state()
+  if state is None:
+    return None
+  _connected, paired, trusted = state
+  if trusted or not paired:
+    return trusted
+  pin_state, pin_addr = read_device_pin()
+  if pin_state != "ok":
+    return trusted
+  now = time.monotonic()
+  if _trust_attempt["addr"] == pin_addr and now - _trust_attempt["at"] < TRUST_RETRY_S:
+    return trusted
+  _trust_attempt["addr"] = pin_addr
+  _trust_attempt["at"] = now
+  rc, out = _run(["bluetoothctl", "trust", pin_addr], timeout=10)
+  now_trusted = rc == 0 and "trust succeeded" in out
+  log(f"btaudio: pinned device {pin_addr} was paired but not trusted; "
+      f"auto-trust {'applied' if now_trusted else 'FAILED'} "
+      f"(the car's service connections are rejected while it is untrusted)")
+  return now_trusted
+
+
+def user_off() -> bool:
+  """The user's off switch for the car link (the settings
+  panel's car-bluetooth toggle): the flag file's existence is
+  the state. It survives reboots by design -- "off until I tap
+  again" -- and while it is set, the supervisor treats the
+  car's absence as the expected state, not a fault."""
+  return os.path.exists(USER_OFF_TXT)
+
+
+def set_user_off() -> None:
+  """Set the off switch atomically (tmp + replace, fsynced --
+  the pin write's pattern): a half-written flag must never
+  read as a state."""
+  os.makedirs(BT_DIR, exist_ok=True)
+  tmp = USER_OFF_TXT + ".tmp"
+  with open(tmp, "w") as f:
+    f.write("off\n")
+    f.flush()
+    os.fsync(f.fileno())
+  os.replace(tmp, USER_OFF_TXT)
+
+
+def clear_user_off() -> None:
+  try:
+    os.unlink(USER_OFF_TXT)
+  except OSError:
+    pass
 
 
 # ----------------------------------------------------------------

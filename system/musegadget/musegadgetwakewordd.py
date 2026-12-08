@@ -1270,6 +1270,7 @@ def main() -> None:
   suspect_calls: list = []  # wake-admitted calls that ended almost immediately
 
   canary = {"at": 0.0, "holders": []}
+  link_cache = {"at": 0.0, "state": None}
 
   def _publish(bt_v, addr, problem, running, listener_state=None) -> None:
     """_publish_status with the playback canary folded in: in
@@ -1292,6 +1293,33 @@ def main() -> None:
                              "unexpected pid(s) %s (soundd excluded)", holders)
           canary["holders"] = holders
       state["snd_playback_holders"] = canary["holders"]
+    # The pinned car's real link state, published for the
+    # settings panel's car-bluetooth toggle (its label must be
+    # the link's actual state, not the gate's readiness):
+    # refreshed on a 10 s throttle -- at most one
+    # `bluetoothctl info` per publish -- and in Bluetooth mode
+    # only; in parent mode there is no car link to report. The
+    # same refresh drives auto-trust, so a re-pair never needs
+    # the manual bluetoothctl step again. The user-off flag is
+    # a bare file stat and is published in both modes: it
+    # outlives mode toggles, and the toggle's label reads it
+    # even with Bluetooth audio mode off.
+    if btaudio is not None:
+      state["bt_user_off"] = btaudio.user_off()
+      if bt_v:
+        now = time.monotonic()
+        if now - link_cache["at"] >= 10:
+          link_cache["at"] = now
+          link = btaudio.pinned_link_state()
+          if link is not None:
+            trusted = btaudio.ensure_pinned_trusted(
+              link, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
+            if trusted is not None:
+              link = (link[0], link[1], trusted)
+          link_cache["state"] = link
+        link = link_cache["state"]
+        state["bt_connected"] = link[0] if link is not None else None
+        state["bt_trusted"] = link[2] if link is not None else None
     _publish_status(state, status_cache)
 
   def _bt_classify(rc, reason: str, ran: float, role: str) -> None:
@@ -1423,6 +1451,12 @@ def main() -> None:
     _publish(True, None, None, False, "starting")
     if stop["requested"]:
       return
+    if reason == "device-lost" and btaudio is not None and btaudio.user_off():
+      # The user turned the car link off mid-listen: the
+      # device loss is the toggle working, not a flap. No
+      # classification, no latch accounting -- the outer
+      # loop's user-off wait owns the state from here.
+      return
     if reason == "wake":
       # Re-gate before the call role: the detector may have been
       # armed for hours, and the address resolved at session
@@ -1458,6 +1492,11 @@ def main() -> None:
       # exactly these lines on real drives.
       cloudlog.info("musegadgetwakewordd: wake-admitted call ended: rc=%s reason=%s after %.1fs", rc, reason, ran)
       if stop["requested"]:
+        return
+      if reason == "device-lost" and btaudio is not None and btaudio.user_off():
+        # Same as the detector's case above: the user hung
+        # the link up on purpose; not device loss, no flap
+        # accounting.
         return
       if reason == "exit" and rc == 0:
         # A call that ended cleanly is USE, not a crash: it must
@@ -1524,6 +1563,20 @@ def main() -> None:
         sleep_or_stop(POLL_S, stop)
         continue
       bt_addr = None
+      if bt and btaudio is not None and btaudio.user_off():
+        # The user turned the car link off at the settings
+        # panel: link-down is the expected state, not a fault.
+        # No gate, no apply, nothing that would heal or
+        # escalate the car's absence -- publish the off state
+        # and wait. Muse audio stays silent (the fail-closed
+        # design), and the flag clears only from the panel's
+        # connect press.
+        if last_problem != "user-off":
+          cloudlog.info("musegadgetwakewordd: car bluetooth link is off at the user's request; waiting")
+          last_problem = "user-off"
+        _publish(True, None, None, False, "off")
+        sleep_or_stop(BT_DEVICE_POLL_S, stop)
+        continue
       if bt:
         problem, bt_addr, wait_s = bt_gate.check(stop)
         if problem is not None:

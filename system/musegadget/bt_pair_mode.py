@@ -89,8 +89,12 @@ later pairing can never silently become Muse's audio path.
 An existing pin -- even an invalid one -- is never overwritten
 here; re-pinning is the device picker's job in the sunnylink
 menu. This records the outcome of a pairing the external
-device made; it still pairs, trusts, and connects nothing
-itself.
+device made; it still pairs and connects nothing itself. The
+one further exception is trust: when the device this window
+paired is the pinned one, it is trusted on the spot (see
+_trust_pinned_pairing) -- a paired-but-untrusted car's service
+connections are rejected by BlueZ, and Erik does not want
+setting trust by hand to be a step (2026-12-08).
 """
 
 from __future__ import annotations
@@ -220,6 +224,39 @@ def _pin_first_pairing(before: set | None) -> None:
       except OSError:
         pass
   except OSError:
+    pass
+
+
+def _trust_pinned_pairing(before: set | None) -> None:
+  """Trust the pinned device when it was the device paired in
+  this window (Erik, 2026-12-08: trust must be automatic --
+  after the Dec 7 pairing, the car's service connections were
+  rejected until Trusted was set by hand). The supervisor's
+  gate auto-trusts on its poll too (btaudio's
+  ensure_pinned_trusted); doing it here as well closes the
+  window between the bond landing and that poll. Only the
+  pinned address is ever trusted, and only when it is the one
+  new device this window paired. Best-effort throughout: a
+  failure here leaves the gate's auto-trust to catch it."""
+  try:
+    if before is None:
+      return
+    try:
+      with open(DEVICE_TXT) as f:
+        pin = f.read().strip().upper()
+    except OSError:
+      return
+    if not _BDADDR_RE.match(pin):
+      return
+    after = _paired_devices()
+    if after is None or (after - before) != {pin}:
+      return
+    out = subprocess.run([BLUETOOTHCTL, "trust", pin], capture_output=True, text=True, timeout=10)
+    if out.returncode == 0 and "trust succeeded" in (out.stdout or ""):
+      _log(f"auto-trusted pinned device {pin} (paired in this window)")
+    else:
+      _log(f"auto-trust of pinned device {pin} did not take; the gate's auto-trust will retry")
+  except (OSError, subprocess.SubprocessError):
     pass
 
 
@@ -440,6 +477,7 @@ def _run_window(window: int, paired_before: set | None) -> int:
     try:
       teardown()
       _pin_first_pairing(paired_before)
+      _trust_pinned_pairing(paired_before)
     finally:
       loop.quit()
 
