@@ -1,0 +1,39 @@
+from cereal import log
+
+from openpilot.selfdrive.controls.lib.drive_helpers import get_lead_distance_bars
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW, get_jerk_factor
+
+PERSONALITIES = [getattr(log.LongitudinalPersonality, name) for name in log.LongitudinalPersonality.schema.enumerants]
+
+
+class TestLongitudinalPersonality:
+  def test_all_personalities_supported(self):
+    # every enumerant must be handled: an unhandled personality raises
+    # NotImplementedError inside the longitudinal planner every frame
+    for personality in PERSONALITIES:
+      get_T_FOLLOW(personality)
+      get_jerk_factor(personality)
+
+  def test_t_follow_floor(self):
+    # Erik's floor: no personality may follow closer than a 1.0 s gap
+    for personality in PERSONALITIES:
+      assert get_T_FOLLOW(personality) >= 1.0
+
+  def test_enumerants_dense(self):
+    # the distance-button cycle and the UI option lists assume values are 0..n-1
+    values = sorted(log.LongitudinalPersonality.schema.enumerants.values())
+    assert values == list(range(len(values)))
+
+  def test_slipstream_values(self):
+    assert get_T_FOLLOW(log.LongitudinalPersonality.slipstream) == 1.0
+    assert get_jerk_factor(log.LongitudinalPersonality.slipstream) == 0.5
+
+  def test_lead_distance_bars_in_range(self):
+    # HUD bars are packed into a 2-bit signal on cars that display them;
+    # every personality must map into 1..3 (see get_lead_distance_bars)
+    for personality in PERSONALITIES:
+      assert 1 <= get_lead_distance_bars(personality) <= 3
+    assert get_lead_distance_bars(log.LongitudinalPersonality.slipstream) == 1
+    # the pre-existing mapping must not move
+    existing = [log.LongitudinalPersonality.aggressive, log.LongitudinalPersonality.standard, log.LongitudinalPersonality.relaxed]
+    assert [get_lead_distance_bars(p) for p in existing] == [1, 2, 3]

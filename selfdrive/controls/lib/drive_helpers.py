@@ -1,4 +1,6 @@
 import numpy as np
+
+from cereal import log
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 
@@ -68,3 +70,12 @@ def get_curvature_from_plan(yaws, yaw_rates, t_idxs, vego, action_t):
     psi_target = np.interp(action_t, t_idxs, yaws)
   psi_rate = yaw_rates[0]
   return curv_from_psis(psi_target, psi_rate, vego, action_t)
+
+
+def get_lead_distance_bars(personality: log.LongitudinalPersonality) -> int:
+  # HUD bars run 1 (closest) to 3 (farthest) and are packed into a 2-bit signal on cars
+  # that display them (e.g. Honda HUD_DISTANCE), so the value must stay within 1..3;
+  # slipstream follows closer than aggressive, so it also shows 1 bar
+  if personality == log.LongitudinalPersonality.slipstream:
+    return 1
+  return min(personality.raw + 1, 3)
