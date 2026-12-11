@@ -2,6 +2,7 @@
 import math
 import numpy as np
 
+from cereal import log
 import cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
@@ -173,6 +174,23 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)
     self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
     self.prev_accel_clip = accel_clip
+
+    # Limo: one positive-only limiter after the stock clip (so turn/coast
+    # limits above can only lower it further, and E2E is covered too). Any
+    # raw <= 0 passes through exactly -- braking is untouched -- and every
+    # other personality returns the stock output unchanged; proof and
+    # tunable constants in longitudinal_gentle.py. Limo is the relaxed slot.
+    is_limo = sm['selfdriveState'].personality == log.LongitudinalPersonality.relaxed
+    stock_a_target = self.output_a_target
+    self.output_a_target = self.limo_accel.update(self.output_a_target, v_ego, is_limo, reset_state, self.dt)
+    if is_limo and not reset_state and 0 <= self.output_a_target < stock_a_target:
+      # Anti-phantom (Claude review F1): the limiter bound on the positive
+      # side, so don't hand the next MPC frame a current accel the car was
+      # never asked for -- unwinding it would delay brake onset after a
+      # limited resume. Positive side only; a_desired is never raised, and
+      # negative plans are untouched. (The MPC's own a_prev solution shift
+      # and the v_desired_filter's 2 s pull to v_ego are stock machinery.)
+      self.a_desired = min(self.a_desired, float(self.output_a_target))
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')

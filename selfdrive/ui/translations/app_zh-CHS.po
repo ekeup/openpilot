@@ -545,10 +545,6 @@ msgstr "行驶时录制并保存麦克风音频。音频将包含在 comma conne
 msgid "Regulatory"
 msgstr "法规"
 
-#: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Relaxed"
-msgstr "从容"
-
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "Remote access"
 msgstr "远程访问"

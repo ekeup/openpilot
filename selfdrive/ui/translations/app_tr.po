@@ -545,10 +545,6 @@ msgstr "Sürüş sırasında mikrofon sesini kaydedip saklayın. Ses, comma conn
 msgid "Regulatory"
 msgstr "Mevzuat"
 
-#: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Relaxed"
-msgstr "Rahat"
-
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "Remote access"
 msgstr "Uzaktan erişim"

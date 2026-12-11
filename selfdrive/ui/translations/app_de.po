@@ -545,10 +545,6 @@ msgstr "Mikrofonton während der Fahrt aufzeichnen und speichern. Die Audiospur 
 msgid "Regulatory"
 msgstr "Vorschriften"
 
-#: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Relaxed"
-msgstr "Entspannt"
-
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "Remote access"
 msgstr "Fernzugriff"

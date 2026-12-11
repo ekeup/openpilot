@@ -545,10 +545,6 @@ msgstr "Записуйте та зберігайте аудіо з мікроф�
 msgid "Regulatory"
 msgstr "Нормативні документи"
 
-#: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Relaxed"
-msgstr "Спокійний"
-
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "Remote access"
 msgstr "Віддалений доступ"

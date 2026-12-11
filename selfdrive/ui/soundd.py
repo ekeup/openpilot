@@ -184,6 +184,9 @@ class Soundd(QuietMode):
         sm.update(0)
 
         self.load_param()
+        if sm.updated['selfdriveState']:
+          # Limo bundles quiet alerts without writing the QuietMode param
+          self.set_personality(sm['selfdriveState'].personality)
 
         # Always update volume, even when alert is playing
         if sm.updated['soundPressure']:

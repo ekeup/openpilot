@@ -31,17 +31,19 @@ sections:
   - key: LongitudinalPersonality
     widget: multiple_button
     title: Driving Personality
-    description: Standard is recommended. In aggressive mode, sunnypilot will follow lead cars closer and be more aggressive
-      with the gas and brake. In relaxed mode sunnypilot will stay further away from lead cars. In slipstream mode sunnypilot
-      will follow lead cars closer than in aggressive mode. On supported cars, you can
-      cycle through these personalities with your steering wheel distance button.
+    description: Standard is recommended. In aggressive mode, sunnypilot will follow lead cars closer and react more
+      briskly. In limo mode sunnypilot will stay much further away from lead cars (about 94 m at 70 mph), accelerate
+      very gently, and quiet the non-warning chimes. Limo does not soften braking, so opening the gap again after a
+      cut-in can still brake firmly; only the acceleration is gentler. In slipstream mode sunnypilot will follow lead cars closer than in
+      aggressive mode. On supported cars, you can cycle through these personalities with your steering wheel distance
+      button.
     options:
     - value: 0
       label: Aggressive
     - value: 1
       label: Standard
     - value: 2
-      label: Relaxed
+      label: Limo
     - value: 3
       label: Slipstream
     enablement:

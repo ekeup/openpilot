@@ -382,7 +382,10 @@ class BigMultiParamToggle(BigMultiToggle):
     self._load_value()
 
   def _load_value(self):
-    self.set_value(self._options[self._params.get(self._param) or 0])
+    # clamp: a corrupt/out-of-range int (bad SSH write, removed stop) must
+    # not IndexError the UI
+    idx = max(0, min(len(self._options) - 1, self._params.get(self._param) or 0))
+    self.set_value(self._options[idx])
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)

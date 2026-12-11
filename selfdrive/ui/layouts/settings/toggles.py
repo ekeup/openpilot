@@ -23,8 +23,9 @@ DESCRIPTIONS = {
   ),
   "DisengageOnAccelerator": tr_noop("When enabled, pressing the accelerator pedal will disengage sunnypilot."),
   "LongitudinalPersonality": tr_noop(
-    "Standard is recommended. In aggressive mode, sunnypilot will follow lead cars closer and be more aggressive with the gas and brake. " +
-    "In relaxed mode sunnypilot will stay further away from lead cars. In slipstream mode sunnypilot will follow lead cars closer than in aggressive mode. " +
+    "Standard is recommended. In aggressive mode, sunnypilot will follow lead cars closer and react more briskly. " +
+    "In limo mode sunnypilot will stay much further away from lead cars, accelerate very gently, and quiet the non-warning chimes. " +
+    "Limo does not soften braking; only the acceleration is gentler. In slipstream mode sunnypilot will follow lead cars closer than in aggressive mode. " +
     "On supported cars, you can cycle through these personalities with " +
     "your steering wheel distance button."
   ),
@@ -100,7 +101,7 @@ class TogglesLayout(Widget):
     self._long_personality_setting = multiple_button_item(
       lambda: tr("Driving Personality"),
       lambda: tr(DESCRIPTIONS["LongitudinalPersonality"]),
-      buttons=[lambda: tr("Aggressive"), lambda: tr("Standard"), lambda: tr("Relaxed"), lambda: tr("Slipstream")],
+      buttons=[lambda: tr("Aggressive"), lambda: tr("Standard"), lambda: tr("Limo"), lambda: tr("Slipstream")],
       button_width=300,
       callback=self._set_longitudinal_personality,
       selected_index=self._params.get("LongitudinalPersonality", return_default=True),

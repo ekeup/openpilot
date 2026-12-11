@@ -351,3 +351,11 @@ class TestItemCompleteness:
     assert lp is not None
     assert "options" in lp
     assert len(lp["options"]) == 4
+
+  def test_limo_personality_labels(self, schema):
+    """The relaxed slot is displayed as Limo, in enum order."""
+    cruise = next(p for p in schema["panels"] if p["id"] == "cruise")
+    items = {i["key"]: i for i in _iter_panel_items(cruise)}
+    options = items["LongitudinalPersonality"]["options"]
+    assert [o["label"] for o in options] == ["Aggressive", "Standard", "Limo", "Slipstream"]
+    assert [o["value"] for o in options] == [0, 1, 2, 3]

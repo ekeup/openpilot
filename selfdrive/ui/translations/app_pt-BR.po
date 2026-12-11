@@ -545,10 +545,6 @@ msgstr "Grave e armazene o áudio do microfone enquanto dirige. O áudio será i
 msgid "Regulatory"
 msgstr "Regulatório"
 
-#: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Relaxed"
-msgstr "Relaxado"
-
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "Remote access"
 msgstr "Acesso remoto"

@@ -545,10 +545,6 @@ msgstr "走行中にマイク音声を記録・保存します。音声は comma
 msgid "Regulatory"
 msgstr "規制情報"
 
-#: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Relaxed"
-msgstr "リラックス"
-
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "Remote access"
 msgstr "リモートアクセス"
