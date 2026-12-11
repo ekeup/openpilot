@@ -37,3 +37,16 @@ class TestLongitudinalPersonality:
     # the pre-existing mapping must not move
     existing = [log.LongitudinalPersonality.aggressive, log.LongitudinalPersonality.standard, log.LongitudinalPersonality.relaxed]
     assert [get_lead_distance_bars(p) for p in existing] == [1, 2, 3]
+
+  def test_lead_distance_bars_message_field(self):
+    # production passes a capnp message field (with .raw), not a schema constant int;
+    # both representations must map to the same bars
+    expected = {log.LongitudinalPersonality.aggressive: 1, log.LongitudinalPersonality.standard: 2,
+                log.LongitudinalPersonality.relaxed: 3, log.LongitudinalPersonality.slipstream: 1}
+    for personality, bars in expected.items():
+      msg = log.Event.new_message()
+      msg.init('selfdriveState')
+      msg.selfdriveState.personality = personality
+      field = msg.as_reader().selfdriveState.personality
+      assert hasattr(field, "raw")  # plain ints have no .raw, so this really exercises the message-field path
+      assert get_lead_distance_bars(field) == bars

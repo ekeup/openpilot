@@ -76,6 +76,8 @@ def get_lead_distance_bars(personality: log.LongitudinalPersonality) -> int:
   # HUD bars run 1 (closest) to 3 (farthest) and are packed into a 2-bit signal on cars
   # that display them (e.g. Honda HUD_DISTANCE), so the value must stay within 1..3;
   # slipstream follows closer than aggressive, so it also shows 1 bar
-  if personality == log.LongitudinalPersonality.slipstream:
+  # capnp message fields expose .raw, while schema constants (and tests) are plain ints
+  raw = getattr(personality, "raw", personality)
+  if raw == log.LongitudinalPersonality.slipstream:
     return 1
-  return min(personality.raw + 1, 3)
+  return min(raw + 1, 3)
