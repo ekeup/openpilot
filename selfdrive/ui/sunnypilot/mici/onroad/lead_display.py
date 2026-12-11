@@ -28,14 +28,25 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 LEAD_SPEED_FONT_SIZE = 39
 MAX_LEAD_SPEED = 100.0  # m/s; beyond this the radar value is not sane
 
-# Other cars (Dec 11, 2026): smaller, dimmer, pale-cyan numbers on the Honda
-# radar tracks around the lead (see other_car_speeds.py for selection), so
-# the big white lead number stays unmistakable -- and visibly jumps between
-# the small labels if radard's lead choice flip-flops. Size shrinks with
-# distance so far labels don't swamp the horizon. Same bare number and units
-# as the lead.
-OTHER_SPEED_FONT_SIZE_NEAR = 26
-OTHER_SPEED_FONT_SIZE_FAR = 18
+# Other cars (Dec 11, 2026): pale-cyan numbers on the Honda radar tracks
+# around the lead (see other_car_speeds.py for selection). Same bare number
+# and units as the lead.
+#
+# Sizing is Erik's design call the same day: the lead is differentiated by a
+# font exactly 10% bigger than the other cars' labels (he considered an
+# underline and settled on size; no underline). The lead keeps the 39 he
+# enlarged it to earlier, so the others are derived from it, never a magic
+# number of their own. Fixed, not distance-scaled: the lead number is itself
+# fixed at every range, so only a fixed other-car size holds the 10% at any
+# comparable distance -- scaling the others down with range would bring back
+# the tiny far labels he rejected. Clutter is bounded elsewhere (max 6
+# visible, 80 m, dedupe in other_car_speeds.py). Pale cyan vs the lead's
+# white stays as a subtle second cue; size is the differentiator he chose.
+# A float size is fine here: draw_text_ex/measure_text_cached both just
+# multiply it by FONT_SCALE, which applies equally to lead and others, so
+# the ratio on screen is the ratio below.
+LEAD_FONT_RATIO = 1.10  # lead font = 1.10 x other-car font
+OTHER_SPEED_FONT_SIZE = LEAD_SPEED_FONT_SIZE / LEAD_FONT_RATIO  # 35.4545...
 OTHER_SPEED_COLOR = rl.Color(165, 215, 255, 220)
 
 SCREEN_MARGIN = 16
@@ -54,7 +65,7 @@ class LeadDisplay:
   def _draw_other_car(self, car, point) -> None:
     conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     speed_text = str(round(car.v_abs * conversion))
-    font_size = int(round(float(np.interp(car.d_rel, [10.0, 80.0], [OTHER_SPEED_FONT_SIZE_NEAR, OTHER_SPEED_FONT_SIZE_FAR]))))
+    font_size = OTHER_SPEED_FONT_SIZE
     text_size = measure_text_cached(self._font_bold, speed_text, font_size)
     # Centred on the track's ground point, nudged down like the lead number
     # sits below its old chevron apex. Not clamped into the rect: the renderer
