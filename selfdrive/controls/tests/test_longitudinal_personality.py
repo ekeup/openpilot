@@ -37,6 +37,16 @@ class TestLongitudinalPersonality:
     # the pre-existing mapping must not move
     existing = [log.LongitudinalPersonality.aggressive, log.LongitudinalPersonality.standard, log.LongitudinalPersonality.relaxed]
     assert [get_lead_distance_bars(p) for p in existing] == [1, 2, 3]
+    # non-Honda ports keep the generic three-bar mapping exactly
+    assert [get_lead_distance_bars(p, "toyota") for p in existing] == [1, 2, 3]
+    assert get_lead_distance_bars(log.LongitudinalPersonality.slipstream, "toyota") == 1
+
+  def test_lead_distance_bars_honda_four_bars(self):
+    # Honda's cluster has four indicators; 4 is masked to HUD_DISTANCE=0 by
+    # opendbc's 2-bit CAN packer, Honda's historical max-distance encoding
+    ordered = [log.LongitudinalPersonality.slipstream, log.LongitudinalPersonality.aggressive,
+               log.LongitudinalPersonality.standard, log.LongitudinalPersonality.relaxed]
+    assert [get_lead_distance_bars(p, "honda") for p in ordered] == [1, 2, 3, 4]
 
   def test_lead_distance_bars_message_field(self):
     # production passes a capnp message field (with .raw), not a schema constant int;
@@ -50,3 +60,8 @@ class TestLongitudinalPersonality:
       field = msg.as_reader().selfdriveState.personality
       assert hasattr(field, "raw")  # plain ints have no .raw, so this really exercises the message-field path
       assert get_lead_distance_bars(field) == bars
+    # the production message-field path also reaches Honda's fourth bar
+    msg = log.Event.new_message()
+    msg.init('selfdriveState')
+    msg.selfdriveState.personality = log.LongitudinalPersonality.relaxed
+    assert get_lead_distance_bars(msg.as_reader().selfdriveState.personality, "honda") == 4

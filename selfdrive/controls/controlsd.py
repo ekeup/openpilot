@@ -186,7 +186,7 @@ class Controls(ControlsExt):
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
-    hudControl.leadDistanceBars = get_lead_distance_bars(self.sm['selfdriveState'].personality)
+    hudControl.leadDistanceBars = get_lead_distance_bars(self.sm['selfdriveState'].personality, self.CP.brand)
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
     hudControl.rightLaneVisible = True

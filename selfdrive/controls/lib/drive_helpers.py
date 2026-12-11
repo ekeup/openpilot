@@ -72,12 +72,20 @@ def get_curvature_from_plan(yaws, yaw_rates, t_idxs, vego, action_t):
   return curv_from_psis(psi_target, psi_rate, vego, action_t)
 
 
-def get_lead_distance_bars(personality: log.LongitudinalPersonality) -> int:
-  # HUD bars run 1 (closest) to 3 (farthest) and are packed into a 2-bit signal on cars
-  # that display them (e.g. Honda HUD_DISTANCE), so the value must stay within 1..3;
-  # slipstream follows closer than aggressive, so it also shows 1 bar
+def get_lead_distance_bars(personality: log.LongitudinalPersonality, brand: str = "") -> int:
+  # Generic HUD bars run 1 (closest) to 3 (farthest); slipstream follows closer than
+  # aggressive, so on three-bar clusters it also shows 1 bar.
+  # Honda clusters have four distance indicators. HUD_DISTANCE is 2 bits, with
+  # 1/2/3/0 encoding 1/2/3/4 bars (0 was historically hardcoded as Honda's max
+  # distance display; opendbc's packer masks 4 to 0). Keep the four-bar value
+  # Honda-only so other ports' 1..3 consumers are unchanged.
   # capnp message fields expose .raw, while schema constants (and tests) are plain ints
   raw = getattr(personality, "raw", personality)
+  if brand == "honda":
+    return {log.LongitudinalPersonality.slipstream: 1,
+            log.LongitudinalPersonality.aggressive: 2,
+            log.LongitudinalPersonality.standard: 3,
+            log.LongitudinalPersonality.relaxed: 4}.get(raw, 3)
   if raw == log.LongitudinalPersonality.slipstream:
     return 1
   return min(raw + 1, 3)
