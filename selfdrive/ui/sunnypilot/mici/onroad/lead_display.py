@@ -19,12 +19,17 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 # label, overlaid at the lead car's position on the camera view. This
 # replaces the earlier same-day display (chevron + gap-in-seconds hero +
 # distance/relative-speed chip), which he found too much; the chevron, the
-# gap readout and the chip are all gone. The number is centred on the spot
-# the stock lead chevron occupied (its position still comes from
-# ModelRenderer._update_leads) and is drawn in the model renderer like the
-# chevron was, so it follows the chevron's visibility: shown whenever the
-# lead indicator renders (openpilot longitudinal control + valid
-# radarState), including while disengaged.
+# gap readout and the chip are all gone. It is drawn in the model renderer
+# like the chevron was, so it follows the chevron's visibility: shown
+# whenever the lead indicator renders (openpilot longitudinal control +
+# valid radarState), including while disengaged.
+#
+# Placement (Erik, Dec 11, 2026): the number first sat on the stock
+# chevron's road-surface spot, i.e. below the car; he wants it centred
+# right over the top of the car. Lead and other-car labels alike are now
+# centred, both ways, on a point SPEED_LABEL_HEIGHT (1.3 m) above the road
+# at the vehicle, projected by ModelRenderer._map_vehicle_to_screen -- see
+# there for why a projected height rather than a pixel nudge.
 LEAD_SPEED_FONT_SIZE = 39
 MAX_LEAD_SPEED = 100.0  # m/s; beyond this the radar value is not sane
 
@@ -67,12 +72,11 @@ class LeadDisplay:
     speed_text = str(round(car.v_abs * conversion))
     font_size = OTHER_SPEED_FONT_SIZE
     text_size = measure_text_cached(self._font_bold, speed_text, font_size)
-    # Centred on the track's ground point, nudged down like the lead number
-    # sits below its old chevron apex. Not clamped into the rect: the renderer
-    # already rejected off-screen tracks, and clamping would detach a label
-    # from its car.
+    # Centred both ways on the raised point over the top of the car. Not
+    # clamped into the rect: the renderer already rejected off-screen
+    # tracks, and clamping would detach a label from its car.
     text_x = point[0] - text_size.x / 2
-    text_y = point[1] + 6 - text_size.y / 2
+    text_y = point[1] - text_size.y / 2
     rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x + 2, text_y + 2), font_size, 0, rl.Color(0, 0, 0, 200))
     rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x, text_y), font_size, 0, OTHER_SPEED_COLOR)
 
@@ -83,7 +87,7 @@ class LeadDisplay:
       return
 
     lead_vehicle = lead_vehicles[0]
-    if not lead_vehicle.chevron or len(lead_vehicle.chevron) < 3:
+    if lead_vehicle.label_point is None and len(lead_vehicle.chevron) < 3:
       return
 
     # Absolute lead speed: radard's vLead when it is populated, otherwise
@@ -104,11 +108,19 @@ class LeadDisplay:
     speed_text = str(round(v_lead * conversion))
     text_size = measure_text_cached(self._font_bold, speed_text, LEAD_SPEED_FONT_SIZE)
 
-    # Centre the number on the chevron's position: apex x, midway between
-    # the apex and the base.
-    chevron = lead_vehicle.chevron
-    center_x = chevron[1][0]
-    center_y = (chevron[1][1] + chevron[0][1]) / 2
+    # Centre the number both ways on the raised point over the top of the
+    # car. The old chevron spot (apex x, midway to the base, below the car)
+    # is only a fallback for the edge case where the raised point clips out
+    # of the renderer's clip region but the ground point did not -- a lead
+    # number in the old place beats no lead number. Unlike the other-car
+    # labels this one stays clamped into the rect, as it always has: a lead
+    # half out of frame in a cut-in still shows its speed at the edge.
+    if lead_vehicle.label_point is not None:
+      center_x, center_y = lead_vehicle.label_point
+    else:
+      chevron = lead_vehicle.chevron
+      center_x = chevron[1][0]
+      center_y = (chevron[1][1] + chevron[0][1]) / 2
     text_x = float(np.clip(center_x - text_size.x / 2, SCREEN_MARGIN,
                            max(SCREEN_MARGIN, rect.width - text_size.x - SCREEN_MARGIN)))
     text_y = float(np.clip(center_y - text_size.y / 2, SCREEN_MARGIN,

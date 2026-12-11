@@ -19,6 +19,21 @@ CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
 MAX_DRAW_DISTANCE = 100.0
 
+# Erik (Dec 11, 2026), looking at the live UI: the speed number sat below
+# the car (the stock chevron spot is a road-surface point, and the other-car
+# labels used the same ground point) -- he wants it centred right over the
+# top of the car. So labels are anchored to a point this far above the road
+# at the vehicle's dRel, projected through the same calibration transform
+# as everything else. Projecting a real height, rather than nudging pixels,
+# is what makes it behave at every range: the anchor keeps the same place
+# on the vehicle as it shrinks with distance and converges on the horizon
+# with the car, never floating off into the sky the way a fixed pixel
+# offset would. 1.3 m is just under a sedan's roofline (~1.45 m) and on the
+# upper hatch of an SUV, so the fixed-size digits straddle the roof/upper
+# body; a semi trailer is 3-4 m tall, so there the number sits on the lower
+# half of the trailer, still on the vehicle. One constant to tune in-car.
+SPEED_LABEL_HEIGHT = 1.3  # m above the road surface
+
 THROTTLE_COLORS = [
   rl.Color(13, 248, 122, 102),   # HSLF(148/360, 0.94, 0.51, 0.4)
   rl.Color(114, 255, 92, 89),    # HSLF(112/360, 1.0, 0.68, 0.35)
@@ -50,6 +65,13 @@ class LeadVehicle:
   glow: list[float] = field(default_factory=list)
   chevron: list[float] = field(default_factory=list)
   fill_alpha: int = 0
+  # Screen point SPEED_LABEL_HEIGHT above the road at the lead, for the
+  # speed number (LeadDisplay). Separate from the chevron, which stays on
+  # the stock road-surface point; either can be missing on its own when
+  # only one of them projects inside the clip region (a very close lead
+  # has its ground point far below the view, but the top of the car is
+  # right there).
+  label_point: tuple[float, float] | None = None
 
 
 class ModelRenderer(Widget, ModelRendererSP):
@@ -187,13 +209,28 @@ class ModelRenderer(Widget, ModelRendererSP):
     for i, lead_data in enumerate(leads):
       if lead_data and lead_data.status:
         d_rel, y_rel, v_rel = lead_data.dRel, lead_data.yRel, lead_data.vRel
-        idx = self._get_path_length_idx(path_x_array, d_rel)
+        point = self._map_vehicle_to_screen(d_rel, y_rel, path_x_array)
+        label_point = self._map_vehicle_to_screen(d_rel, y_rel, path_x_array, SPEED_LABEL_HEIGHT)
+        if point or label_point:
+          vehicle = self._update_lead_vehicle(d_rel, v_rel, point, self._rect) if point else LeadVehicle()
+          vehicle.label_point = label_point
+          self._lead_vehicles[i] = vehicle
 
-        # Get z-coordinate from path at the lead vehicle position
-        z = self._path.raw_points[idx, 2] if idx < len(self._path.raw_points) else 0.0
-        point = self._map_to_screen(d_rel, -y_rel + self._camera_offset, z + self._path_offset_z)
-        if point:
-          self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect)
+  def _map_vehicle_to_screen(self, d_rel, y_rel, path_x_array, height=0.0):
+    """Project a vehicle at dRel/yRel, `height` metres above the road there.
+
+    The road height comes from the model path's z at that distance (so hills
+    are followed, as the stock lead point always has; adjacent lanes reuse
+    the ego path's z, ignoring road crown/banking, as before). The calib
+    frame is x forward, y right, z DOWN (common/transformations/camera.py),
+    and _path_offset_z is the camera height that takes the path's z down to
+    the road surface -- so a point above the road SUBTRACTS its height.
+    """
+    if d_rel <= 0:
+      return None  # _map_to_screen has no depth-sign check; never draw a mirrored vehicle (NaN already fails its clip test)
+    idx = self._get_path_length_idx(path_x_array, d_rel)
+    z = self._path.raw_points[idx, 2] if idx < len(self._path.raw_points) else 0.0
+    return self._map_to_screen(d_rel, -y_rel + self._camera_offset, z + self._path_offset_z - height)
 
   def _update_other_cars(self, sm, radar_state, path_x_array):
     """Project filtered Honda radar tracks (liveTracks) for the other-car speed labels."""
@@ -206,16 +243,17 @@ class ModelRenderer(Widget, ModelRendererSP):
 
     cars = select_other_cars(sm['liveTracks'].points, sm['carState'].vEgo, radar_state.leadOne)
     for car in cars:
-      idx = self._get_path_length_idx(path_x_array, car.d_rel)
-      z = self._path.raw_points[idx, 2] if idx < len(self._path.raw_points) else 0.0
-      # Same car-space projection and sign convention as _update_leads
-      point = self._map_to_screen(car.d_rel, -car.y_rel + self._camera_offset, z + self._path_offset_z)
+      # Same projection and label height as the lead's number: centred over
+      # the top of the car, not on the road below it
+      point = self._map_vehicle_to_screen(car.d_rel, car.y_rel, path_x_array, SPEED_LABEL_HEIGHT)
       if point is None:
         continue
       # _map_to_screen only clips to the rect +/- CLIP_MARGIN, and the lead
-      # chevron clamps itself back on screen. An other-car label must not be
+      # number clamps itself back on screen. An other-car label must not be
       # clamped (it would point at the wrong car), so reject tracks whose
-      # ground point is outside the view instead.
+      # label point is outside the view instead. Judging the raised point,
+      # not the ground point, also means a near car whose tyres are below
+      # the view but whose body is plainly visible now gets its label.
       if not (12 <= point[0] <= self._rect.width - 12 and 10 <= point[1] <= self._rect.height - 10):
         continue
       self._other_cars.append((car, point))
