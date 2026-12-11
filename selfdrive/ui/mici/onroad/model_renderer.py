@@ -13,6 +13,7 @@ from openpilot.system.ui.lib.shader_polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
 
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.model_renderer import LANE_LINE_COLORS_SP, ModelRendererSP
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.other_car_speeds import MAX_OTHER_CARS, select_other_cars
 
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
@@ -62,6 +63,7 @@ class ModelRenderer(Widget, ModelRendererSP):
     self._lane_line_probs = np.zeros(4, dtype=np.float32)
     self._road_edge_stds = np.zeros(2, dtype=np.float32)
     self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
+    self._other_cars = []  # (OtherCar, screen point) for the radar speed labels
     self._path_offset_z = HEIGHT_INIT[0]
 
     # Initialize ModelPoints objects
@@ -135,7 +137,7 @@ class ModelRenderer(Widget, ModelRendererSP):
 
     # Update model data when needed
     model_updated = sm.updated['modelV2']
-    if model_updated or sm.updated['radarState'] or self._transform_dirty:
+    if model_updated or sm.updated['radarState'] or sm.updated['liveTracks'] or self._transform_dirty:
       if model_updated:
         self._update_raw_points(model)
 
@@ -146,6 +148,9 @@ class ModelRenderer(Widget, ModelRendererSP):
       self._update_model(lead_one, path_x_array)
       if render_lead_indicator:
         self._update_leads(radar_state, path_x_array)
+        self._update_other_cars(sm, radar_state, path_x_array)
+      else:
+        self._other_cars = []  # draw is gated the same way; never keep stale labels around
       self._transform_dirty = False
 
     # Draw elements (hide when disengaged)
@@ -158,7 +163,7 @@ class ModelRenderer(Widget, ModelRendererSP):
       # vehicle's speed, drawn at the lead car's position (see LeadDisplay).
       # It follows the chevron's old visibility, i.e. it is not gated on
       # disengaged.
-      self.lead_display.draw(sm, radar_state, self._rect, self._lead_vehicles)
+      self.lead_display.draw(sm, radar_state, self._rect, self._lead_vehicles, self._other_cars)
 
   def _update_raw_points(self, model):
     """Update raw 3D points from model data"""
@@ -189,6 +194,33 @@ class ModelRenderer(Widget, ModelRendererSP):
         point = self._map_to_screen(d_rel, -y_rel + self._camera_offset, z + self._path_offset_z)
         if point:
           self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect)
+
+  def _update_other_cars(self, sm, radar_state, path_x_array):
+    """Project filtered Honda radar tracks (liveTracks) for the other-car speed labels."""
+    self._other_cars = []
+    # liveTracks is invalid when card reports any radar error (canError /
+    # radarFault / wrongConfig / temporary); alive drops a stalled stream
+    # within 0.5 s. Either way: no labels rather than stale ones.
+    if not (sm.valid['liveTracks'] and sm.alive['liveTracks']):
+      return
+
+    cars = select_other_cars(sm['liveTracks'].points, sm['carState'].vEgo, radar_state.leadOne)
+    for car in cars:
+      idx = self._get_path_length_idx(path_x_array, car.d_rel)
+      z = self._path.raw_points[idx, 2] if idx < len(self._path.raw_points) else 0.0
+      # Same car-space projection and sign convention as _update_leads
+      point = self._map_to_screen(car.d_rel, -car.y_rel + self._camera_offset, z + self._path_offset_z)
+      if point is None:
+        continue
+      # _map_to_screen only clips to the rect +/- CLIP_MARGIN, and the lead
+      # chevron clamps itself back on screen. An other-car label must not be
+      # clamped (it would point at the wrong car), so reject tracks whose
+      # ground point is outside the view instead.
+      if not (12 <= point[0] <= self._rect.width - 12 and 10 <= point[1] <= self._rect.height - 10):
+        continue
+      self._other_cars.append((car, point))
+      if len(self._other_cars) >= MAX_OTHER_CARS:
+        break
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""

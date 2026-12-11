@@ -46,6 +46,7 @@ class UIState(UIStateSP):
         "onroadEvents",
         "liveCalibration",
         "radarState",
+        "liveTracks",  # Honda radar tracks for the mici other-car speed labels (display only)
         "deviceState",
         "pandaStates",
         "carParams",

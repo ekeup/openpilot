@@ -28,6 +28,16 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 LEAD_SPEED_FONT_SIZE = 39
 MAX_LEAD_SPEED = 100.0  # m/s; beyond this the radar value is not sane
 
+# Other cars (Dec 11, 2026): smaller, dimmer, pale-cyan numbers on the Honda
+# radar tracks around the lead (see other_car_speeds.py for selection), so
+# the big white lead number stays unmistakable -- and visibly jumps between
+# the small labels if radard's lead choice flip-flops. Size shrinks with
+# distance so far labels don't swamp the horizon. Same bare number and units
+# as the lead.
+OTHER_SPEED_FONT_SIZE_NEAR = 26
+OTHER_SPEED_FONT_SIZE_FAR = 18
+OTHER_SPEED_COLOR = rl.Color(165, 215, 255, 220)
+
 SCREEN_MARGIN = 16
 
 
@@ -35,7 +45,27 @@ class LeadDisplay:
   def __init__(self):
     self._font_bold = gui_app.font(FontWeight.BOLD)
 
-  def draw(self, sm, radar_state, rect: rl.Rectangle, lead_vehicles) -> None:
+  def draw(self, sm, radar_state, rect: rl.Rectangle, lead_vehicles, other_cars=()) -> None:
+    """Draw other-car speeds, then the lead's on top. Others show even with no lead."""
+    for car, point in other_cars:
+      self._draw_other_car(car, point)
+    self._draw_lead(sm, radar_state, rect, lead_vehicles)
+
+  def _draw_other_car(self, car, point) -> None:
+    conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
+    speed_text = str(round(car.v_abs * conversion))
+    font_size = int(round(float(np.interp(car.d_rel, [10.0, 80.0], [OTHER_SPEED_FONT_SIZE_NEAR, OTHER_SPEED_FONT_SIZE_FAR]))))
+    text_size = measure_text_cached(self._font_bold, speed_text, font_size)
+    # Centred on the track's ground point, nudged down like the lead number
+    # sits below its old chevron apex. Not clamped into the rect: the renderer
+    # already rejected off-screen tracks, and clamping would detach a label
+    # from its car.
+    text_x = point[0] - text_size.x / 2
+    text_y = point[1] + 6 - text_size.y / 2
+    rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x + 2, text_y + 2), font_size, 0, rl.Color(0, 0, 0, 200))
+    rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x, text_y), font_size, 0, OTHER_SPEED_COLOR)
+
+  def _draw_lead(self, sm, radar_state, rect: rl.Rectangle, lead_vehicles) -> None:
     """Draw the lead vehicle's speed (bare number) at the lead car's position."""
     lead = radar_state.leadOne
     if not lead or not lead.status:
