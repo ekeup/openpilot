@@ -1314,44 +1314,45 @@ def main() -> None:
     # settings panel's car-bluetooth toggle (its label must be
     # the link's actual state, not the gate's readiness):
     # refreshed on a 10 s throttle -- at most one
-    # `bluetoothctl info` per publish -- and in Bluetooth mode
-    # only; in parent mode there is no car link to report. The
-    # same refresh drives auto-trust, so a re-pair never needs
-    # the manual bluetoothctl step again. The user-off flag is
-    # a bare file stat and is published in both modes: it
-    # outlives mode toggles, and the toggle's label reads it
-    # even with Bluetooth audio mode off.
+    # `bluetoothctl info` per publish -- in BOTH modes: the
+    # toggle disconnects/reconnects the link itself whether or
+    # not Bluetooth audio mode is on, so its label needs the
+    # link state either way (Claude review, Dec 13, 2026). The
+    # same refresh drives auto-trust in Bluetooth mode, so a
+    # re-pair never needs the manual bluetoothctl step again.
+    # The user-off flag is a bare file stat and is published
+    # in both modes: it outlives mode toggles, and the
+    # toggle's label reads it even with Bluetooth audio off.
     if btaudio is not None:
       state["bt_user_off"] = btaudio.user_off()
-      if bt_v:
-        now = time.monotonic()
-        pin_state, pin_addr = btaudio.read_device_pin()
-        if pin_state != "ok":
-          pin_addr = None
-        # The pin is re-read every publish (a file read, cheap)
-        # so a pin change from the picker invalidates the cache
-        # at once instead of serving the old device's state for
-        # up to a throttle period.
-        if now - link_cache["at"] >= 10 or link_cache["pin"] != pin_addr:
-          link_cache["at"] = now
-          link_cache["pin"] = pin_addr
-          link = btaudio.pinned_link_state(timeout=3.0)
-          if link is not None:
-            # timeout=3 like the info read: _publish also runs
-            # from the child monitors' status callbacks, so a
-            # refresh must stay bounded (worst case ~6 s, once
-            # per throttle period, and only in the brief
-            # paired-but-untrusted window does the trust half
-            # run at all). The 60 s retry throttle in
-            # ensure_pinned_trusted re-tries a slow attempt.
-            trusted = btaudio.ensure_pinned_trusted(
-              link, addr=pin_addr, timeout=3.0, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
-            if trusted is not None:
-              link = (link[0], link[1], trusted)
-          link_cache["state"] = link
-        link = link_cache["state"]
-        state["bt_connected"] = link[0] if link is not None else None
-        state["bt_trusted"] = link[2] if link is not None else None
+      now = time.monotonic()
+      pin_state, pin_addr = btaudio.read_device_pin()
+      if pin_state != "ok":
+        pin_addr = None
+      # The pin is re-read every publish (a file read, cheap)
+      # so a pin change from the picker invalidates the cache
+      # at once instead of serving the old device's state for
+      # up to a throttle period.
+      if now - link_cache["at"] >= 10 or link_cache["pin"] != pin_addr:
+        link_cache["at"] = now
+        link_cache["pin"] = pin_addr
+        link = btaudio.pinned_link_state(timeout=3.0)
+        if link is not None:
+          # timeout=3 like the info read: _publish also runs
+          # from the child monitors' status callbacks, so a
+          # refresh must stay bounded (worst case ~6 s, once
+          # per throttle period, and only in the brief
+          # paired-but-untrusted window does the trust half
+          # run at all). The 60 s retry throttle in
+          # ensure_pinned_trusted re-tries a slow attempt.
+          trusted = btaudio.ensure_pinned_trusted(
+            link, addr=pin_addr, timeout=3.0, log=lambda msg: cloudlog.info("musegadgetwakewordd: %s", msg))
+          if trusted is not None:
+            link = (link[0], link[1], trusted)
+        link_cache["state"] = link
+      link = link_cache["state"]
+      state["bt_connected"] = link[0] if link is not None else None
+      state["bt_trusted"] = link[2] if link is not None else None
     _publish_status(state, status_cache)
 
   def _bt_classify(rc, reason: str, ran: float, role: str) -> None:

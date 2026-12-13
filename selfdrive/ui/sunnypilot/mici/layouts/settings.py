@@ -192,9 +192,6 @@ class CarBluetoothBigButton(SettingsBigButton):
         # of showing a pending state for the full window.
         self.set_value("disconnecting..." if self._op == "disconnect" else "connecting...")
         return
-    if status is not None and not status.get("bt_mode"):
-      self.set_value("bt audio off")
-      return
     connected, user_off = self._status_connected(status, pin)
     if user_off:
       # "off" is the Muse state; a link the car raised on
@@ -203,6 +200,11 @@ class CarBluetoothBigButton(SettingsBigButton):
       self.set_value("connected (muse off)" if connected is True else "off")
     elif status is None or connected is None:
       self.set_value("unknown")
+    elif not status.get("bt_mode"):
+      # The toggle works on the link itself with Bluetooth
+      # audio mode off too, so the label still leads with
+      # the real link state (Claude review, Dec 13, 2026).
+      self.set_value("connected (bt audio off)" if connected else "not connected (bt audio off)")
     else:
       self.set_value("connected" if connected else "not connected")
 
@@ -224,7 +226,10 @@ class CarBluetoothBigButton(SettingsBigButton):
     # The read can block briefly on bluetoothctl -- the same
     # press-time read the sunnylink device picker already
     # does; refresh() stays cheap.
-    link = btaudio.pinned_link_state()
+    # timeout=2: this read runs on the UI thread, so a wedged
+    # bluetoothd must not freeze the panel for the default 5 s
+    # (Claude review, Dec 13, 2026).
+    link = btaudio.pinned_link_state(timeout=2.0)
     if link is None:
       return  # state unreadable: never toggle on a guess
     connected = link[0]
