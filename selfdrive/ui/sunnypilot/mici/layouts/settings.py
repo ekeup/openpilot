@@ -129,6 +129,17 @@ class CarBluetoothBigButton(SettingsBigButton):
     self._press_wall = 0.0
     self.refresh()
 
+  def _get_label_font_size(self):
+    # SettingsBigButton's 64 wraps "car bluetooth" onto two
+    # lines in the 402x180 button, leaving under one line of
+    # room for the 36pt status value below it -- Erik saw
+    # the name only, no status (2026-12-13). 48 (BigButton's
+    # own default, and the wifi button's size) keeps the
+    # name on one line and leaves room for even the longest
+    # status ("not connected (bt audio off)") to wrap onto
+    # two lines beneath it.
+    return 48
+
   def _op_failed(self) -> bool:
     return self._proc is not None and self._proc.poll() not in (None, 0)
 
