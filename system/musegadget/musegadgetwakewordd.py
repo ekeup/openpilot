@@ -1337,7 +1337,7 @@ def main() -> None:
         link_cache["at"] = now
         link_cache["pin"] = pin_addr
         link = btaudio.pinned_link_state(timeout=3.0)
-        if link is not None:
+        if link is not None and bt_v:
           # timeout=3 like the info read: _publish also runs
           # from the child monitors' status callbacks, so a
           # refresh must stay bounded (worst case ~6 s, once
