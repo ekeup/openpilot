@@ -63,7 +63,9 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.relaxed:
     # Limo (the old relaxed slot, displayed as Limo). Deliberately still 1.0:
     # these MPC costs are symmetric, so raising them would soften braking
-    # onset too. Limo smoothness is positive-only, in longitudinal_gentle.py.
+    # onset inside the solver too, where no escape could reach it. Limo
+    # smoothness (accel in v1, comfort braking in v2) is post-plan, in
+    # longitudinal_gentle.py, fenced in by escapes to the stock output.
     return 1.0
   elif personality==log.LongitudinalPersonality.standard:
     return 1.0
@@ -77,12 +79,13 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.relaxed:
-    # Limo: 2.8 s + STOP_DISTANCE = ~94 m at 70 mph (3.0 s of whole-gap
-    # headway; t_follow 3.0 would be ~100 m). Erik, Dec 11, 2026: he does
-    # not mind cut-ins. Gap only -- a_min, costs and the brake path are
-    # unchanged, so re-gapping after a cut-in is not softened on the brake
-    # side; only the acceleration recovery is limo-smooth.
-    return 2.8
+    # Limo v2: 3.0 s + STOP_DISTANCE = ~100 m at 70 mph. Erik, Dec 15,
+    # 2026: a default three-second gap, used for smoothness in both
+    # directions -- the v1 acceleration limits plus comfort braking
+    # (post-plan, escape-fenced, in longitudinal_gentle.py). This is a
+    # deliberate reversal of his Dec 13, 2026 "braking untouched" call.
+    # a_min, the MPC costs and shouldStop are still unchanged here.
+    return 3.0
   elif personality==log.LongitudinalPersonality.standard:
     return 1.45
   elif personality==log.LongitudinalPersonality.aggressive:

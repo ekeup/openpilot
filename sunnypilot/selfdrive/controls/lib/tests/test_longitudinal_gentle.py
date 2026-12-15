@@ -5,8 +5,10 @@ import numpy as np
 import pytest
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import (
-  LIMO_ACCEL_BP, LIMO_ACCEL_VALS, LIMO_MAX_ACCEL, LimoAcceleration,
-  limit_positive_accel, limo_limits, personality_display_name)
+  LIMO_ACCEL_BP, LIMO_ACCEL_VALS, LIMO_A_REQ_OFF, LIMO_A_REQ_ON, LIMO_BRAKE_JERK,
+  LIMO_BRAKE_MIN_SPEED, LIMO_COMFORT_DECEL, LIMO_ESCAPE_DECEL, LIMO_ESCAPE_DWELL,
+  LIMO_ESCAPE_RELEASE_DECEL, LIMO_MAX_ACCEL, LimoAcceleration, LimoComfortBrake,
+  limit_positive_accel, limo_limits, personality_display_name, required_decel)
 
 DT = 0.05  # planner rate, DT_MDL
 MPH = 0.44704
@@ -20,7 +22,12 @@ def stock_cap(v):
 
 
 class TestBrakingUntouched:
-  """Erik's explicit requirement: acceleration only, no braking changes."""
+  """V1 requirement on the ACCEL limiter itself: it never touches braking.
+
+  (Limo v2 braking is a separate class, LimoComfortBrake below, with its
+  own escape-fenced tests; this class still pins the accel limiter's
+  half of the contract.)
+  """
 
   def test_nonpositive_raw_is_exact_identity_for_all_state(self):
     rng = random.Random(20261211)
@@ -115,10 +122,11 @@ class TestLimoLimits:
     assert 0.28 < limo_limits(16.0)[1] < 0.55
 
   def test_gap_arithmetic(self):
-    # t_follow 2.8 (asserted against long_mpc in test_longitudinal_personality)
-    # + 6 m STOP_DISTANCE; Erik approved ~94 m at 70 mph, not t_follow 3.0
-    for mph, expected in ((30, 43.6), (50, 68.6), (70, 93.6)):
-      assert 2.8 * mph * MPH + 6.0 == pytest.approx(expected, abs=0.1)
+    # t_follow 3.0 (asserted against long_mpc in test_longitudinal_personality)
+    # + 6 m STOP_DISTANCE; Erik, Dec 15, 2026: a default three-second gap,
+    # ~100 m at 70 mph (v1 was 2.8 s / ~94 m)
+    for mph, expected in ((30, 46.2), (50, 73.1), (70, 99.9)):
+      assert 3.0 * mph * MPH + 6.0 == pytest.approx(expected, abs=0.1)
 
   def test_cap_never_exceeded_and_ramp_slope_is_jerk(self):
     g = LimoAcceleration()
@@ -175,6 +183,227 @@ class TestLimoLimits:
       raw = rng.uniform(0.0, 2.0)
       out = g.update(raw, rng.uniform(0.0, 45.0), True, False, DT)
       assert 0.0 <= out <= raw
+
+
+class TestRequiredDecel:
+  def test_not_closing_is_zero(self):
+    assert required_decel(20.0, 25.0, 50.0, 6.0) == 0.0
+    assert required_decel(25.0, 25.0, 50.0, 6.0) == 0.0
+
+  def test_claude_cross_checks(self):
+    # Claude design consult + code review, Dec 15, 2026: at 70 mph the
+    # a_req >= 1.2 crossing is ~114 m behind a 10 mph slower lead (the
+    # d - 6 term), ~1.38 at the 100 m nominal gap, and ~400 m from a
+    # stopped lead
+    v = 70 * MPH
+    v_lead = v - 10 * MPH
+    assert required_decel(v, v_lead, 114.0, 6.0) == pytest.approx(1.202, abs=0.01)
+    assert required_decel(v, v_lead, 114.0, 6.0) >= LIMO_A_REQ_ON
+    assert required_decel(v, v_lead, 120.0, 6.0) < LIMO_A_REQ_ON
+    assert required_decel(v, v_lead, 100.0, 6.0) == pytest.approx(1.381, abs=0.01)
+    assert required_decel(v, 0.0, 400.0, 6.0) == pytest.approx(1.242, abs=0.01)
+    assert required_decel(v, 0.0, 400.0, 6.0) >= LIMO_A_REQ_ON
+
+  def test_guards(self):
+    # a reversing lead counts as stopped; the usable-gap floor keeps the
+    # denominator sane at point-blank range
+    assert required_decel(10.0, -3.0, 30.0, 6.0) == pytest.approx(100.0 / 48.0)
+    assert required_decel(10.0, 0.0, 5.0, 6.0) == 50.0
+    assert required_decel(10.0, 0.0, 0.0, 6.0) == 50.0
+
+
+class TestLimoComfortBrake:
+  V = 70 * MPH  # highway
+
+  def run(self, brake, raws, **kw):
+    args = dict(v_ego=self.V, is_limo=True, reset_state=False, escape_state=False, a_req=None, dt=DT)
+    args.update(kw)
+    return [brake.update(raw, **args) for raw in raws]
+
+  def test_comfort_cap_holds_under_sustained_inband_demand(self):
+    # task test (i): a sustained -1.9 demand (inside the band, no escape
+    # flags) is held at the -1.5 cap and never goes below it
+    b = LimoComfortBrake()
+    outs = self.run(b, [-1.9] * 200)
+    assert min(outs) == pytest.approx(LIMO_COMFORT_DECEL)
+    assert all(o >= LIMO_COMFORT_DECEL for o in outs)
+    assert outs[-1] == LIMO_COMFORT_DECEL
+
+  def test_onset_jerk_never_exceeds_brake_jerk(self):
+    # a step demand to the cap is reached on the jerk ramp, not in a step
+    # (first frame is the engagement frame: it seeds the floor at 0)
+    b = LimoComfortBrake()
+    assert b.update(0.0, self.V, True, False, False, None, DT) == 0.0
+    outs = self.run(b, [-1.5] * 100)
+    assert outs[0] == pytest.approx(-LIMO_BRAKE_JERK * DT)
+    for prev, out in zip(outs, outs[1:], strict=False):
+      assert prev - out <= LIMO_BRAKE_JERK * DT + 1e-9
+    assert outs[-1] == LIMO_COMFORT_DECEL
+    # 0 to cap takes about cap/jerk seconds
+    assert sum(o > LIMO_COMFORT_DECEL + 0.001 for o in outs) * DT == pytest.approx(1.5 / LIMO_BRAKE_JERK, abs=0.1)
+
+  def test_gentle_following_tracks_demand_and_release_is_immediate(self):
+    # task test (i): gentle following profile -- ease to -1.2, hold, release
+    b = LimoComfortBrake()
+    ramp = [-1.2 * i / 40 for i in range(41)]  # 0 -> -1.2 over 2 s
+    hold = [-1.2] * 60
+    release = [0.0]
+    outs = self.run(b, ramp + hold + release)
+    assert all(o >= LIMO_COMFORT_DECEL for o in outs)
+    assert outs[len(ramp) + 30] == pytest.approx(-1.2)  # converged onto the demand
+    assert outs[-1] == 0.0  # brake release is never held up
+
+  def test_brake_release_from_cap_is_immediate(self):
+    b = LimoComfortBrake()
+    self.run(b, [-1.9] * 100)  # floor at the cap
+    assert b.update(-0.2, self.V, True, False, False, None, DT) == -0.2
+    assert b.update(0.3, self.V, True, False, False, None, DT) == 0.3
+
+  def test_escape_by_demand_same_frame(self):
+    # task test (ii): demand at/below the escape decel passes exactly,
+    # the same frame, from any comfort state
+    b = LimoComfortBrake()
+    self.run(b, [-1.9] * 100)  # floor at the cap
+    assert b.update(-2.5, self.V, True, False, False, None, DT) == -2.5
+    assert b.update(-3.5, self.V, True, False, False, None, DT) == -3.5
+    b2 = LimoComfortBrake()  # also from a cold start
+    assert b2.update(-2.0, self.V, True, False, False, None, DT) == -2.0
+
+  def test_escape_by_state_flag_is_exact(self):
+    # task test (ii): shouldStop / forceDecel / crash / lead-state escape
+    # (all planner-side, arriving as escape_state) passes raw exactly,
+    # even a gentle raw the comfort path would have ramped
+    b = LimoComfortBrake()
+    assert b.update(-0.8, self.V, True, False, True, None, DT) == -0.8
+
+  def test_escape_by_a_req_with_hysteresis(self):
+    # task test (ii): a_req >= 1.2 escapes; between off and on it stays
+    # latched; at <= 0.9, after the dwell, with shallow demand, it
+    # releases back to the comfort path without a step
+    b = LimoComfortBrake()
+    assert b.update(-1.0, self.V, True, False, False, 1.25, DT) == -1.0  # escaped from cold
+    for _ in range(60):  # a_req in the hysteresis band: still escaped
+      assert b.update(-1.9, self.V, True, False, False, 1.0, DT) == -1.9
+    outs = [b.update(-1.0, self.V, True, False, False, LIMO_A_REQ_OFF - 0.1, DT) for _ in range(40)]
+    assert not b.escaped
+    assert outs[-1] == -1.0  # floor tracked the output throughout: no step
+
+  def test_latch_dwell_blocks_early_release(self):
+    b = LimoComfortBrake()
+    assert b.update(-1.8, self.V, True, False, True, None, DT) == -1.8  # escape frame
+    # triggers clear, but inside the dwell a firm in-band demand must
+    # still pass exactly (comfort would cap it at -1.5)
+    frames = int(LIMO_ESCAPE_DWELL / DT) - 2
+    for _ in range(frames):
+      assert b.update(-1.9, self.V, True, False, False, None, DT) == -1.9
+    assert b.escaped
+
+  def test_latch_needs_shallow_demand_to_release(self):
+    # dwell alone is not enough: a demand still deeper than the release
+    # threshold holds the latch indefinitely
+    b = LimoComfortBrake()
+    b.update(-1.8, self.V, True, False, True, None, DT)
+    for _ in range(200):  # 10 s, well past the dwell
+      assert b.update(-1.8, self.V, True, False, False, None, DT) == -1.8
+    assert b.escaped
+
+  def test_radar_dropout_cannot_release_latch(self):
+    # task test (ii): escaped on a_req, the lead then drops out entirely;
+    # with demand still firm the latch must hold (Claude Q4)
+    b = LimoComfortBrake()
+    assert b.update(-1.8, self.V, True, False, False, 1.3, DT) == -1.8
+    for _ in range(60):
+      assert b.update(-1.8, self.V, True, False, False, None, DT) == -1.8
+    assert b.escaped
+
+  def test_close_cut_in_profile_escapes_to_stock(self):
+    # task test (ii): the v1 offline scenario, 45 m cut-in with the lead
+    # 10 mph slower -- planned demand ramps to -2.16. While the demand is
+    # gentle the limiter visibly binds; from the frame the demand crosses
+    # the escape decel, output equals stock exactly.
+    b = LimoComfortBrake()
+    demand = [-2.16 * min(1.0, i / 40) for i in range(41)] + [-2.16] * 60
+    outs = self.run(b, demand)
+    cross = next(i for i, d in enumerate(demand) if d <= LIMO_ESCAPE_DECEL)
+    assert any(o > d + 0.05 for o, d in zip(outs[:cross], demand[:cross], strict=True))  # limiter was working
+    assert outs[cross:] == demand[cross:]  # and from the crossing, stock exactly
+
+  def test_escape_recovery_has_no_step(self):
+    # after a hard escape, when demand shallows past the release
+    # threshold the comfort path resumes from the tracked floor,
+    # never stepping the output
+    b = LimoComfortBrake()
+    b.update(-3.0, self.V, True, False, False, None, DT)
+    shallow = LIMO_ESCAPE_RELEASE_DECEL + 0.2
+    outs = [b.update(shallow, self.V, True, False, False, None, DT) for _ in range(40)]
+    assert not b.escaped
+    assert outs[-1] == -1.0
+    assert all(abs(o) <= 1.5 + 1e-9 for o in outs[1:])
+
+  def test_non_limo_is_exact_identity(self):
+    # task test (iii): other personalities never see the brake limiter
+    b = LimoComfortBrake()
+    rng = random.Random(4)
+    for _ in range(5000):
+      raw = rng.uniform(-3.5, 2.0)
+      out = b.update(raw, rng.uniform(0.0, 45.0), False, False,
+                     rng.random() < 0.5, rng.choice([None, 0.5, 1.3]), DT)
+      assert out == raw
+
+  def test_reset_publishes_stock_and_clears_state(self):
+    b = LimoComfortBrake()
+    self.run(b, [-1.9] * 100)
+    assert b.update(-1.9, self.V, True, True, False, None, DT) == -1.9
+    assert not b.escaped and not b.seeded
+    # the next engagement re-seeds the floor from its first stock output
+    # (Claude review should-fix) instead of ramping up from zero
+    assert b.update(-1.0, self.V, True, False, False, None, DT) == -1.0
+
+  def test_engagement_seeds_floor_from_stock_output(self):
+    # engaging into an already-developed braking situation must not spend
+    # ~2 s ramping the floor up from zero: the first frame is capped at
+    # the comfort cap, not at one jerk step
+    b = LimoComfortBrake()
+    assert b.update(-1.9, self.V, True, False, False, None, DT) == LIMO_COMFORT_DECEL
+    # and an in-band first demand passes exactly (the floor starts there)
+    b2 = LimoComfortBrake()
+    assert b2.update(-1.0, self.V, True, False, False, None, DT) == -1.0
+
+  def test_latch_survives_bypass_interlude(self):
+    # an E2E/DEC interlude (is_limo=False) returns stock but must not
+    # clear the escape latch or its dwell (Claude review should-fix)
+    b = LimoComfortBrake()
+    assert b.update(-1.8, self.V, True, False, True, None, DT) == -1.8  # escape
+    for _ in range(10):  # bypassed: stock out, latch frozen
+      assert b.update(-0.5, self.V, False, False, False, None, DT) == -0.5
+    assert b.escaped
+    # back in Limo, still inside the dwell: an in-band firm demand still
+    # passes exactly (comfort would cap it at LIMO_COMFORT_DECEL)
+    assert b.update(-1.9, self.V, True, False, False, None, DT) == -1.9
+
+  def test_dt_is_clamped(self):
+    # a planner stall must not turn one frame into seconds of ramp
+    b = LimoComfortBrake()
+    b.update(0.0, self.V, True, False, False, None, DT)  # engagement frame
+    assert b.update(-1.5, self.V, True, False, False, None, 10.0) == pytest.approx(-LIMO_BRAKE_JERK * 0.25)
+
+  def test_low_speed_bypass(self):
+    # below LIMO_BRAKE_MIN_SPEED the limiter is out of the path entirely
+    # (stop approach / creep), even for an in-band demand
+    b = LimoComfortBrake()
+    v = LIMO_BRAKE_MIN_SPEED - 0.1
+    assert b.update(-1.9, v, True, False, False, None, DT) == -1.9
+    # and just above it, the comfort path is live (first frame seeds the
+    # floor from the stock output, so it lands on the cap, not a ramp)
+    b2 = LimoComfortBrake()
+    assert b2.update(-1.9, LIMO_BRAKE_MIN_SPEED + 0.1, True, False, False, None, DT) == LIMO_COMFORT_DECEL
+
+  def test_positive_raw_passes_untouched(self):
+    # positives are the accel limiter's territory; the brake limiter
+    # must not touch them even mid-comfort-braking
+    b = LimoComfortBrake()
+    self.run(b, [-1.9] * 100)
+    assert b.update(0.8, self.V, True, False, False, None, DT) == 0.8
 
 
 class TestDisplayName:

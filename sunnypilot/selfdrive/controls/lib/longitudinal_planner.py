@@ -11,7 +11,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.sunnypilot.selfdrive.controls.lib.dec.dec import DynamicExperimentalController
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import LimoAcceleration
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import LimoAcceleration, LimoComfortBrake
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
@@ -36,6 +36,10 @@ class LongitudinalPlannerSP:
     # Limo acceleration limits (positive-only, Limo only,
     # applied by the planner after the stock clip; see longitudinal_gentle.py)
     self.limo_accel = LimoAcceleration()
+    # Limo v2 comfort braking limits (Limo only, bypassed when the E2E
+    # source is active, applied by the planner after the accel limiter;
+    # see longitudinal_gentle.py)
+    self.limo_brake = LimoComfortBrake()
 
     self.output_v_target = 0.
     self.output_a_target = 0.

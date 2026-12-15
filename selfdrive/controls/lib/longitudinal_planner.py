@@ -12,6 +12,8 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import STOP_DISTANCE, get_T_FOLLOW
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import LIMO_DANGER_FRACTION, LIMO_LEAD_HARD_BRAKE, required_decel
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -177,11 +179,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     # Limo: one positive-only limiter after the stock clip (so turn/coast
     # limits above can only lower it further, and E2E is covered too). Any
-    # raw <= 0 passes through exactly -- braking is untouched -- and every
-    # other personality returns the stock output unchanged; proof and
-    # tunable constants in longitudinal_gentle.py. Limo is the relaxed slot.
+    # raw <= 0 passes through exactly at this stage, and every other
+    # personality returns the stock output unchanged; proof and tunable
+    # constants in longitudinal_gentle.py. Limo is the relaxed slot.
     is_limo = sm['selfdriveState'].personality == log.LongitudinalPersonality.relaxed
     stock_a_target = self.output_a_target
+    # Note: limo_accel.prev tracks the stock output, not the brake-limited
+    # one; at a brake-to-accel transition its ramp starts from the deeper
+    # stock value, and the brake limiter below still clamps the result to
+    # its own floor ramp, so the transition stays smooth and conservative.
     self.output_a_target = self.limo_accel.update(self.output_a_target, v_ego, is_limo, reset_state, self.dt)
     if is_limo and not reset_state and 0 <= self.output_a_target < stock_a_target:
       # Anti-phantom (Claude review F1): the limiter bound on the positive
@@ -191,6 +197,40 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # negative plans are untouched. (The MPC's own a_prev solution shift
       # and the v_desired_filter's 2 s pull to v_ego are stock machinery.)
       self.a_desired = min(self.a_desired, float(self.output_a_target))
+
+    # Limo v2: comfort braking limiter, after the accel limiter (the two
+    # work disjoint sign ranges; the accel limiter passes raw <= 0
+    # exactly). Limo only, and bypassed in E2E mode (passed as not-Limo):
+    # a vision-only obstacle has no radar state to feed the escapes, so
+    # E2E braking keeps stock behaviour exactly. Any escape condition
+    # hands the stock output through exactly; the escape set, latch and
+    # tunable constants are in longitudinal_gentle.py. The lead escapes
+    # consider BOTH radar leads -- the MPC plans against both, and a
+    # leadOne cut-out can reveal a stopped leadTwo (Claude review
+    # must-fix 2).
+    # Deliberately NO brake-side a_desired mirror (unlike the accel F1
+    # fix above): a_desired is the MPC's initial accel state next frame,
+    # so pinning it to the limited output would make the stock demand
+    # itself endogenous -- the demand escape would read "a0 plus one
+    # jerk-limited step" instead of the true stock demand, and could
+    # fire seconds late, or never in a plateau (Claude review must-fix
+    # 1). Leaving a_desired at the stock plan errs the other way: the
+    # MPC believes it is braking slightly harder than the car is, which
+    # is conservative, like ordinary actuator lag.
+    a_req = None
+    lead_escape = False
+    if is_limo:
+      desired_dist = get_T_FOLLOW(sm['selfdriveState'].personality) * v_ego + STOP_DISTANCE
+      for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo):
+        if lead.status:
+          lead_req = required_decel(v_ego, lead.vLead, lead.dRel, STOP_DISTANCE)
+          a_req = lead_req if a_req is None else max(a_req, lead_req)
+          lead_escape = lead_escape or (lead.aLeadK <= LIMO_LEAD_HARD_BRAKE or
+                                        lead.dRel < LIMO_DANGER_FRACTION * desired_dist)
+    escape_state = (self.output_should_stop or force_slow_decel or self.mpc.crash_cnt >= 1 or
+                    self.mpc.solution_status != 0 or lead_escape)
+    self.output_a_target = self.limo_brake.update(self.output_a_target, v_ego, is_limo and not self.is_e2e(sm),
+                                                  reset_state, escape_state, a_req, self.dt)
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')

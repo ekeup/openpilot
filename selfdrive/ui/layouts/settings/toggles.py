@@ -25,7 +25,8 @@ DESCRIPTIONS = {
   "LongitudinalPersonality": tr_noop(
     "Standard is recommended. In aggressive mode, sunnypilot will follow lead cars closer and react more briskly. " +
     "In limo mode sunnypilot will stay much further away from lead cars, accelerate very gently, and quiet the non-warning chimes. " +
-    "Limo does not soften braking; only the acceleration is gentler. In slipstream mode sunnypilot will follow lead cars closer than in aggressive mode. " +
+    "Limo also brakes early and gently in ordinary following, but never limits braking when safety demands more. " +
+    "In slipstream mode sunnypilot will follow lead cars closer than in aggressive mode. " +
     "On supported cars, you can cycle through these personalities with " +
     "your steering wheel distance button."
   ),

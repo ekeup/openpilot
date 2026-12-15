@@ -64,6 +64,23 @@ import numpy as np
 #
 # This module imports no cereal/native code, so the limiter and display map
 # are unit-testable off-device.
+#
+# --- Limo v2 addendum (Dec 15, 2026) ----------------------------------------
+# Erik reversed the Dec 13 "braking untouched" decision above: "make it as
+# smooth as possible, with a default three second gap, and use that gap to
+# have better braking and better acceleration... like the best limo drivers
+# in the world... without sacrificing any safety." So v2: t_follow 2.8 ->
+# 3.0 s (long_mpc.py), the acceleration side below is unchanged, and
+# LimoComfortBrake (bottom of this file) adds comfort braking -- a decel
+# cap and a brake-jerk ramp on the planner output, Limo only, that is
+# fenced in by escape conditions which hand the stock output through
+# exactly the moment anything safety-relevant demands more. The v1
+# braking-untouched proof above still holds for limit_positive_accel
+# itself; braking behaviour in Limo is now governed by the v2 section.
+# Design consult and review: Claude (see limo-v2-2026-12-15.md in
+# comma-review). The honest boundary, same shape as v1's: inside the
+# comfort band the car brakes later and gentler than stock would -- that
+# is the feature -- and the escape set is the entire safety case for it.
 
 # --- Display names -----------------------------------------------------------
 # The personality-changed toast used to derive its text from the cereal enum
@@ -158,4 +175,180 @@ class LimoAcceleration:
     cap, jerk = limo_limits(v_ego)
     out = limit_positive_accel(float(raw), self.prev, cap, jerk, dt)
     self.prev = out
+    return out
+
+
+# --- Limo v2 comfort braking -------------------------------------------------
+#
+# What a good chauffeur actually does, in planner terms: with a big gap
+# (3.0 s in v2) there is time, so braking starts early, builds at a
+# limited rate (brake jerk), and peaks low (comfort decel cap) -- the car
+# eases down on the gap instead of arriving late and braking firmly. And
+# when something genuinely needs the brakes, a chauffeur brakes: the
+# comfort path below is fenced in by escapes, any one of which hands the
+# stock planner output through exactly, that same frame, with the state
+# snapped to it. The limiter can therefore only ever soften braking the
+# stock planner itself considers gentle, in situations an independent
+# kinematic check also considers gentle.
+#
+# The escapes (any one releases; planner computes the state ones):
+#   demand    raw <= LIMO_ESCAPE_DECEL -- the stock planner wants more
+#             than the comfort envelope; its word is final.
+#   a_req     the constant decel required to stop behind the lead at the
+#             stop distance, assuming the lead holds its speed, reaches
+#             LIMO_A_REQ_ON (hysteresis off at LIMO_A_REQ_OFF). This is
+#             the trigger that covers closing traffic and stopped leads,
+#             and the plateau case where stock demand sits inside the
+#             band while the gap quietly erodes.
+#   state     shouldStop, forceDecel, MPC crash counter >= 1, lead
+#             braking hard (aLeadK), or the gap inside
+#             LIMO_DANGER_FRACTION of the desired distance.
+# The latch then holds the escape for at least LIMO_ESCAPE_DWELL and
+# until demand is back above LIMO_ESCAPE_RELEASE_DECEL with every state
+# trigger clear, so the boundary cannot chatter, and a radar dropout
+# mid-brake cannot release it early (release needs a shallow demand,
+# which a dropout does not produce).
+#
+# Numbers, and why (Claude design consult, Dec 15, 2026):
+#   cap -1.5 m/s^2: the v1 offline MPC study at the old 2.8 s gap planned
+#     -0.27..-0.68 for same-speed cut-ins at 74..25 m and -1.25 for a
+#     5 mph slower lead at 45 m; ordinary following lives well inside
+#     -1.5. The cap is an outer bound -- with a_req escaping at 1.2, the
+#     jerk ramp does most of the felt work.
+#   jerk 0.8 m/s^3: 0 to -1.5 in ~1.9 s. 0.6 would feel stricter-limo
+#     but costs more margin against a step demand; 0.8 until a
+#     closed-loop measurement says otherwise.
+#   escape -2.0: Erik's logged clean highway braking demand median was
+#     ~-1.4 and never below ~-2.0 (Dec 11, 2026 assessment), so -2.0
+#     almost never fires in ordinary braking, and anything past it is
+#     definitionally not comfort braking.
+#   a_req on 1.2 / off 0.9: fires at ~114 m behind a 10 mph slower lead
+#     at 70 mph (at the 100 m nominal gap that lead already gives ~1.38,
+#     so highway closing runs on stock, deliberately) and at ~400 m
+#     from a stopped lead.
+#   Below LIMO_BRAKE_MIN_SPEED the limiter is bypassed entirely: at
+#     creep speeds the 6 m buffer and the stop approach matter more
+#     than onset smoothness, and shouldStop escapes cover the stop.
+#
+# MPC bounds/costs, shouldStop computation, FCW, the PID and the car
+# controller are untouched, exactly as in v1 -- the symmetric MPC costs
+# stay stock so urgent braking onset inside the solver is never softened
+# where no post-plan escape could reach it. LongControl consumes only
+# aTarget (error + feedforward) and shouldStop from the plan in this
+# tree, so limiting aTarget genuinely limits what the PID asks for;
+# nothing re-injects the un-limited trajectory.
+
+LIMO_COMFORT_DECEL = -1.5  # m/s^2, deepest output on the comfort path
+LIMO_BRAKE_JERK = 0.8  # m/s^3, rate the comfort floor may deepen
+LIMO_ESCAPE_DECEL = -2.0  # m/s^2, stock demand at/below this passes exactly
+LIMO_ESCAPE_RELEASE_DECEL = -1.2  # m/s^2, latch release needs demand above this
+LIMO_ESCAPE_DWELL = 1.5  # s, minimum time the escape latch holds
+LIMO_A_REQ_ON = 1.2  # m/s^2, required-decel escape engages
+LIMO_A_REQ_OFF = 0.9  # m/s^2, required-decel escape clears
+LIMO_BRAKE_MIN_SPEED = 5.0  # m/s, below this the brake limiter is bypassed
+LIMO_LEAD_HARD_BRAKE = -1.5  # m/s^2, lead aLeadK at/below this escapes: a lead
+# braking at or beyond the comfort cap cannot be followed within the cap --
+# required_decel assumes a constant-speed lead, so the lead's own braking
+# needs its own trigger at the cap, not below it (Claude code review)
+LIMO_DANGER_FRACTION = 0.5  # of desired distance; inside this, escape
+
+
+def required_decel(v_ego: float, v_lead: float, d_rel: float, stop_distance: float) -> float:
+  """Constant decel (m/s^2, positive) ego needs to stop behind the lead.
+
+  Kinematic: the decel that closes the current speed difference over
+  the usable gap (d_rel - stop_distance), i.e. ego ends stop_distance
+  behind a lead that holds its current speed. Assumes the lead holds
+  its speed; a lead that is itself braking is covered by the aLeadK
+  escape, and a lead braking harder than that grows the planner's own
+  demand into the demand escape. 0.0 when not closing.
+  """
+  v_lead = max(0.0, v_lead)
+  if v_ego <= v_lead:
+    return 0.0
+  return (v_ego ** 2 - v_lead ** 2) / (2.0 * max(d_rel - stop_distance, 1.0))
+
+
+class LimoComfortBrake:
+  """Comfort braking limiter state, owned by the longitudinal planner.
+
+  Limo only, and the planner bypasses it (is_limo=False) in E2E mode: a
+  vision-only obstacle has no radar state to feed the escapes, so E2E
+  braking keeps stock behaviour exactly.
+  """
+
+  def __init__(self):
+    self.floor = 0.0  # most-negative output currently permitted, m/s^2
+    self.escaped = False  # escape latch
+    self.escape_time = 0.0  # s since the latch last (re)triggered
+    self.a_req_latched = False
+    self.seeded = False  # floor seeded from a real output since reset
+
+  def update(self, raw: float, v_ego: float, is_limo: bool, reset_state: bool,
+             escape_state: bool, a_req: float | None, dt: float) -> float:
+    raw = float(raw)
+    # Bound the jerk/dwell math: the planner passes a nominal dt, and a
+    # stall must not turn one frame into seconds of ramp or dwell.
+    dt = min(max(dt, 0.0), 0.25)
+
+    if reset_state:
+      # Disengaged / cruise uninitialised: publish the stock plan
+      # untouched and forget everything, so the next engagement starts
+      # clean (its first Limo frame re-seeds the floor, below).
+      self.floor = 0.0
+      self.escaped = False
+      self.escape_time = 0.0
+      self.a_req_latched = False
+      self.seeded = False
+      return raw
+
+    if not is_limo:
+      # Slipstream / Aggressive / Standard (and Limo in E2E mode): stock
+      # output, unchanged, by construction. The floor still tracks the
+      # actual output, so entering Limo starts from where the car
+      # really is -- but the escape latch is FROZEN, not cleared: an
+      # E2E/DEC interlude mid-event must not drop the dwell guarantee
+      # (Claude code review). Only the output needs to be stock here.
+      self.floor = min(raw, 0.0)
+      self.seeded = True
+      return raw
+
+    if not self.seeded:
+      # First Limo frame after a reset: seed the floor from this frame's
+      # stock output instead of ramping up from zero into a braking
+      # situation that is already developed (Claude code review).
+      self.floor = min(raw, 0.0)
+      self.seeded = True
+
+    # Required-decel hysteresis. A dropped lead (a_req None) clears this
+    # sub-latch only; the main latch below still cannot release on a
+    # dropout, because release also needs a shallow stock demand.
+    if a_req is None:
+      self.a_req_latched = False
+    elif a_req >= LIMO_A_REQ_ON:
+      self.a_req_latched = True
+    elif a_req <= LIMO_A_REQ_OFF:
+      self.a_req_latched = False
+
+    if escape_state or self.a_req_latched or raw <= LIMO_ESCAPE_DECEL:
+      self.escaped = True
+      self.escape_time = 0.0
+    elif self.escaped:
+      self.escape_time += dt
+      if (self.escape_time >= LIMO_ESCAPE_DWELL and not escape_state and not self.a_req_latched
+          and raw > LIMO_ESCAPE_RELEASE_DECEL):
+        self.escaped = False
+
+    if self.escaped or v_ego < LIMO_BRAKE_MIN_SPEED:
+      # Escaped (or creep / stop-approach speeds): stock output exactly,
+      # and the floor tracks it, so comfort re-entry ramps from reality
+      # and never steps.
+      self.floor = min(raw, 0.0)
+      return raw
+
+    # Comfort path: the floor may deepen toward the cap at the brake
+    # jerk, and shallows instantly (brake release is never held up).
+    deepest = max(LIMO_COMFORT_DECEL, self.floor - LIMO_BRAKE_JERK * dt)
+    out = max(raw, deepest) if raw < 0.0 else raw
+    self.floor = out if out < 0.0 else 0.0
     return out

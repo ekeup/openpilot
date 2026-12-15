@@ -29,11 +29,12 @@ class TestLongitudinalPersonality:
     assert get_jerk_factor(log.LongitudinalPersonality.slipstream) == 0.5
 
   def test_limo_values(self):
-    # Limo is the relaxed slot: 2.8 s + 6 m (~94 m at 70 mph, Erik Dec 11,
-    # 2026 -- not t_follow 3.0), and the symmetric MPC jerk factor stays 1.0
-    # so braking onset is not softened; Limo smoothness is positive-only
-    # in longitudinal_gentle.py
-    assert get_T_FOLLOW(log.LongitudinalPersonality.relaxed) == 2.8
+    # Limo is the relaxed slot: 3.0 s + 6 m (~100 m at 70 mph, Erik Dec 15,
+    # 2026 -- v2, reversing the Dec 11/13 calls for 2.8 s and untouched
+    # braking), and the symmetric MPC jerk factor stays 1.0 so braking
+    # onset is not softened inside the solver; Limo smoothness (accel and
+    # escape-fenced comfort braking) is post-plan, in longitudinal_gentle.py
+    assert get_T_FOLLOW(log.LongitudinalPersonality.relaxed) == 3.0
     assert get_jerk_factor(log.LongitudinalPersonality.relaxed) == 1.0
     # ordering of the other modes is unmoved
     assert get_T_FOLLOW(log.LongitudinalPersonality.standard) == 1.45
