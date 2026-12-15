@@ -23,8 +23,14 @@ LaneChangeState = log.LaneChangeState
 # adds to the model's desired curvature before clip_curvature. Gains are
 # starting values from the design review and are unverified on the road;
 # the safety envelope below (caps, slew, gates, divergence latch) is the
-# part that must not be loosened without a re-review.
-MAX_OFFSET = 0.30          # m, hard clamp on the setpoint, whatever the param says
+# part that must not be loosened without a re-review. (Re-reviewed
+# Dec 15, 2026 for the 20 in range: MAX_OFFSET raised only together with
+# the lane-width cap below — HALF_LANE_CLEAR / width filter — and the
+# integral anti-windup clamp; everything else unchanged.)
+MAX_OFFSET = 20 * 0.0254   # m, hard clamp on the setpoint, whatever the param says (20 in)
+HALF_LANE_CLEAR = 1.15     # m, car half-width (0.93) + clearance: the applied offset is
+                           # capped at lane_width/2 - this, so the car's side stays off the line
+WIDTH_RELEASE_TAU = 2.0    # s, slow release of the filtered lane width (narrowing is instant)
 KP = 0.08                  # 1/s^2, proportional gain on the lateral error
 KI = 0.02                  # 1/s^3, integral gain (needed: the model re-centres itself)
 INTEGRAL_LIMIT = 0.20      # m/s^2, clamp on the integral's contribution
@@ -48,6 +54,7 @@ class LanePositionOffset:
     self.offset_param = 0.0  # metres, + = right of lane centre
 
     self.centre = 0.0          # filtered measured car offset, + = right of centre
+    self.width_f = None        # filtered lane width (fast attack, slow release); None until first measured
     self.applied = 0.0         # slew-limited setpoint actually being chased
     self.integral = 0.0        # integral of the lateral error
     self.divergence_timer = 0.0
@@ -64,6 +71,7 @@ class LanePositionOffset:
 
   def reset(self) -> None:
     self.centre = 0.0
+    self.width_f = None
     self.applied = 0.0
     self.integral = 0.0
     self.divergence_timer = 0.0
@@ -93,6 +101,20 @@ class LanePositionOffset:
     alpha = dt / (CENTRE_FILTER_TAU + dt)
     self.centre += alpha * (c_raw - self.centre)
 
+    # Filtered lane width for the width cap below: fast attack, slow
+    # release. Narrowing is the unsafe direction, so a narrower reading
+    # applies at once; widening (and upward noise spikes) is released
+    # over WIDTH_RELEASE_TAU. Input is clamped to the sane-lane bounds;
+    # a non-finite width skips the update entirely (min/max would pass
+    # a NaN straight through and poison the filter). Updated before
+    # the gates so it tracks even while the offset is gated off.
+    if math.isfinite(lane_width):
+      w = min(max(lane_width, MIN_LANE_WIDTH), MAX_LANE_WIDTH)
+      if self.width_f is None or w < self.width_f:
+        self.width_f = w
+      else:
+        self.width_f += dt / (WIDTH_RELEASE_TAU + dt) * (w - self.width_f)
+
     # Every gate must hold, or the offset fades out.
     gated = (
       model_v2.meta.laneChangeState == LaneChangeState.off and
@@ -109,6 +131,25 @@ class LanePositionOffset:
     )
 
     target = self.offset_param if gated else 0.0
+
+    # Lane-width cap (Dec 15, 2026 re-review): never hold an offset that
+    # puts the car's side on the lane line. On a 3.6 m highway lane the
+    # cap is 0.65 m, so the full 20 in is available; on a 2.5 m lane it
+    # is 0.10 m. The target is capped, and if the lane narrows under an
+    # already-applied offset, applied is clamped at once (not via the
+    # 0.03 m/s slew). The integral is scaled by the same ratio — at
+    # steady state it is ~proportional to the setpoint, so scaling it
+    # keeps the return governed by the car's own dynamics instead of a
+    # ~25 s integral unwind — but only when the car actually sits
+    # beyond the new cap; scaling on every small downward width
+    # fluctuation would keep knocking the integral down near the cap
+    # boundary and the offset would chronically under-hold.
+    cap = max(0.0, self.width_f / 2.0 - HALF_LANE_CLEAR) if self.width_f is not None else MAX_OFFSET
+    target = max(-cap, min(cap, target))
+    if abs(self.applied) > cap:
+      if math.copysign(1.0, self.applied) * self.centre > cap:
+        self.integral *= cap / abs(self.applied)
+      self.applied = math.copysign(cap, self.applied)
 
     # Slew the applied setpoint toward the target, so live changes from
     # the sunnylink button arrive gently (0.15 m takes about 5 s).
@@ -140,6 +181,12 @@ class LanePositionOffset:
 
     if not freeze_integral:
       self.integral += e * dt
+      # Anti-windup: the term is clamped to INTEGRAL_LIMIT anyway, so
+      # clamp the state to the value that produces it; otherwise the
+      # state keeps growing in saturation and takes ~tens of seconds
+      # to unwind after a reversal (Dec 15, 2026 re-review).
+      i_max = INTEGRAL_LIMIT / KI
+      self.integral = max(-i_max, min(i_max, self.integral))
     integral_term = max(-INTEGRAL_LIMIT, min(INTEGRAL_LIMIT, KI * self.integral))
 
     # Lateral-accel bias; rightward is negative (curvature is + left).
