@@ -27,6 +27,18 @@ LaneChangeState = log.LaneChangeState
 # Dec 15, 2026 for the 20 in range: MAX_OFFSET raised only together with
 # the lane-width cap below — HALF_LANE_CLEAR / width filter — and the
 # integral anti-windup clamp; everything else unchanged.)
+#
+# Dec 15, 2026 sign fix (branch sp-honda-lane-offset-signfix): the
+# measurement lines in update() were written assuming a y-plus-LEFT
+# lane-line frame, but this build's modelV2 lane lines are y-plus-RIGHT
+# (evidence in the note in update()). lane_width therefore came out at
+# about -3.3 m on every real drive, the MIN_LANE_WIDTH gate never passed,
+# and the loop returned 0.0 always — the offset never worked at +/-10 in
+# or at +/-20 in. Erik's Dec 15, 2026 road-test rlogs (route
+# 000000b3--2cae94c107) prove it: the commanded curvature bias is the
+# model's own on every engaged segment. Only the two measurement lines
+# changed; gains, slew, caps, gate thresholds and the integral limit are
+# untouched.
 MAX_OFFSET = 20 * 0.0254   # m, hard clamp on the setpoint, whatever the param says (20 in)
 HALF_LANE_CLEAR = 1.15     # m, car half-width (0.93) + clearance: the applied offset is
                            # capped at lane_width/2 - this, so the car's side stays off the line
@@ -83,9 +95,17 @@ class LanePositionOffset:
       self.reset()
       return 0.0
 
-    # Measure where the car sits in the lane. Model frame: y is + left.
-    # laneLines[1] is the left ego line, laneLines[2] the right ego line,
-    # and y[0] is at x ~= 0, i.e. at the car.
+    # Measure where the car sits in the lane. In THIS build's modelV2 the
+    # lane-line y axis is + RIGHT: sunnypilot/modeld_v2/fill_model_msg.py
+    # fills laneLines raw from the network output with no sign flip, so
+    # laneLines[1] (the left ego line) sits at NEGATIVE y and
+    # laneLines[2] (the right ego line) at positive y; y[0] is at
+    # x ~= 0, i.e. at the car. Proven from Erik's Dec 15, 2026 road-test
+    # rlogs (route 000000b3--2cae94c107): laneLines[1].y[0] ~= -1.7 m and
+    # laneLines[2].y[0] ~= +1.7 m throughout. The codebase's own LDW
+    # (selfdrive/controls/lib/ldw.py) uses the same convention: the left
+    # line counts as close when lane_lines[1].y[0] > -(1.08 +
+    # CAMERA_OFFSET).
     # Guard the list accesses: before the first valid model message these
     # can be empty, and an IndexError here would kill controlsd's loop.
     if (len(model_v2.laneLines) < 3 or len(model_v2.laneLineProbs) < 3 or
@@ -94,10 +114,12 @@ class LanePositionOffset:
       return 0.0
     y_left = model_v2.laneLines[1].y[0]
     y_right = model_v2.laneLines[2].y[0]
-    lane_width = y_left - y_right
-    # Lane centre in the car frame: + means the centre is to the car's
-    # left, i.e. the car itself sits that far RIGHT of centre.
-    c_raw = (y_left + y_right) / 2.0
+    lane_width = y_right - y_left
+    # The lane centre's position in the +right frame is
+    # (y_left + y_right) / 2 — negative when the centre is to the car's
+    # left. Negate it so c_raw keeps this module's semantics: + means
+    # the car itself sits that far RIGHT of centre.
+    c_raw = -(y_left + y_right) / 2.0
     alpha = dt / (CENTRE_FILTER_TAU + dt)
     self.centre += alpha * (c_raw - self.centre)
 
