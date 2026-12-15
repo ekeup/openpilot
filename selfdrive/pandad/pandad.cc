@@ -107,7 +107,7 @@ void can_send_thread(Panda *panda, bool fake_send) {
   }
 }
 
-void can_recv(Panda *panda, PubMaster *pm) {
+size_t can_recv(Panda *panda, PubMaster *pm) {
   static std::vector<can_frame> raw_can_data;
   {
     raw_can_data.clear();
@@ -123,6 +123,7 @@ void can_recv(Panda *panda, PubMaster *pm) {
       canData[i].setSrc(raw_can_data[i].src);
     }
     pm->send("can", msg);
+    return raw_can_data.size();
   }
 }
 
@@ -309,11 +310,11 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool engaged_mads, bool is_onroad, bool spoofing_started, bool always_offroad) {
+std::optional<bool> process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool engaged_mads, bool is_onroad, bool spoofing_started, bool always_offroad) {
   auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started, always_offroad);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
-    return;
+    return std::nullopt;
   }
 
   // check if we should have pandad reconnect
@@ -325,6 +326,7 @@ void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool engaged
   }
 
   panda->send_heartbeat(engaged, engaged_mads);
+  return ignition_opt;
 }
 
 void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, bool is_onroad) {
@@ -426,43 +428,109 @@ void pandad_run(Panda *panda) {
   bool is_onroad = false;
   bool always_offroad = false;
 
+  // Offroad throttle: while the car is parked and offroad, pandad's work steps
+  // run on 1 of every 20 frames (5 Hz effective) instead of every frame. The
+  // 100 Hz cadence itself is kept, so frame divisors and snap-back timing are
+  // unchanged; skipped frames do no SPI work at all.
+  //
+  // 5 Hz is the floor because of the panda firmware heartbeat watchdog: the
+  // panda counts seconds without a heartbeat from us and drops to SILENT
+  // safety mode + power save after 2 s with ignition off
+  // (HEARTBEAT_IGNITION_CNT_OFF in panda/board/main.c). The panda-state step
+  // sends that heartbeat, so at 5 Hz it goes out every 200 ms, far inside the
+  // limit. Do not lower the throttled rate below 5 Hz.
+  //
+  // Snap-back: any CAN frames received while throttled, ignition, engagement,
+  // or the onroad state returns the loop to full rate immediately, and a 5 s
+  // dwell must pass before throttling resumes. Boot also starts with a full
+  // dwell already charged (full_rate_until_ns initialised below), so the
+  // loop runs at full rate for the first 5 s after pandad starts and the
+  // throttle can only engage on positively-read state. The throttle also fails safe:
+  // it only engages while offroad is positively confirmed (deviceState seen
+  // not-started, or boot state where onroad has never been seen and no
+  // deviceState has arrived yet), and a failed panda-state read forces full
+  // rate for a dwell period. Onroad, every step runs on the stock schedule
+  // with the stock divisors, so onroad behaviour is unchanged.
+  const uint64_t OFFROAD_THROTTLE_DIVISOR = 20;  // 100 Hz / 20 = 5 Hz
+  const uint64_t OFFROAD_SNAPBACK_DWELL_NS = 5000000000ULL;  // 5 s
+  bool throttled = false;
+  bool ignition = false;
+  bool device_state_seen = false;
+  bool onroad_seen = false;
+  uint64_t full_rate_until_ns = nanos_since_boot() + OFFROAD_SNAPBACK_DWELL_NS;
+
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
   while (!do_exit && check_connected(panda)) {
-    can_recv(panda, &pm);
+    const bool work_frame = !throttled || (rk.frame() % OFFROAD_THROTTLE_DIVISOR == 0);
+    size_t can_rx_count = 0;
 
-    // Process peripheral state at 20 Hz
-    if (rk.frame() % 5 == 0) {
-      process_peripheral_state(panda, &pm, no_fan_control, is_onroad);
-    }
+    if (work_frame) {
+      can_rx_count = can_recv(panda, &pm);
 
-    // Process panda state at 10 Hz
-    if (rk.frame() % 10 == 0) {
-      sm.update(0);
-      engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
-      if (sm.updated("deviceState")) {
-        is_onroad = sm["deviceState"].getDeviceState().getStarted();
+      // Process peripheral state at 20 Hz (5 Hz while throttled). Accepted
+      // effect at 5 Hz: the IR FirstOrderFilters are built with dt=0.05,
+      // so their time constants stretch ~4x in real time; that only slows IR
+      // brightness convergence while offroad with the driver camera live.
+      // Fan changes are still pushed on change, so thermal control is not
+      // starved.
+      if (rk.frame() % 5 == 0) {
+        process_peripheral_state(panda, &pm, no_fan_control, is_onroad);
       }
-      engaged_mads = process_mads_heartbeat(&sm);
-      always_offroad = panda_safety.getOffroadMode();
-      process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
-      panda_safety.configureSafetyMode(is_onroad);
-    }
 
-    // Send out peripheralState at 2Hz
-    if (rk.frame() % 50 == 0) {
-      send_peripheral_state(panda, &pm);
-    }
+      // Process panda state at 10 Hz (5 Hz while throttled)
+      if (rk.frame() % 10 == 0) {
+        sm.update(0);
+        engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
+        if (sm.updated("deviceState")) {
+          device_state_seen = true;
+          is_onroad = sm["deviceState"].getDeviceState().getStarted();
+        }
+        engaged_mads = process_mads_heartbeat(&sm);
+        always_offroad = panda_safety.getOffroadMode();
+        std::optional<bool> ignition_opt = process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
+        if (ignition_opt) {
+          ignition = ignition_opt.value();
+        } else {
+          // Panda state unreadable: state is in doubt, fail safe at full rate
+          full_rate_until_ns = nanos_since_boot() + OFFROAD_SNAPBACK_DWELL_NS;
+        }
+        panda_safety.configureSafetyMode(is_onroad);
+      }
 
-    // Forward logs from panda to cloudlog if available
-    std::string log = panda->serial_read();
-    if (!log.empty()) {
-      if (log.find("Register 0x") != std::string::npos) {
-        // Log register divergent faults as errors
-        LOGE("%s", log.c_str());
-      } else {
-        LOGD("%s", log.c_str());
+      // Send out peripheralState at 2Hz (1 Hz while throttled)
+      if (rk.frame() % 50 == 0) {
+        send_peripheral_state(panda, &pm);
+      }
+
+      // Forward logs from panda to cloudlog if available
+      std::string log = panda->serial_read();
+      if (!log.empty()) {
+        if (log.find("Register 0x") != std::string::npos) {
+          // Log register divergent faults as errors
+          LOGE("%s", log.c_str());
+        } else {
+          LOGD("%s", log.c_str());
+        }
       }
     }
+
+    // Offroad throttle state update
+    const uint64_t now_ns = nanos_since_boot();
+    if (is_onroad) {
+      onroad_seen = true;
+    }
+    if (is_onroad || ignition || engaged) {
+      full_rate_until_ns = now_ns + OFFROAD_SNAPBACK_DWELL_NS;
+    }
+    if (can_rx_count > 0) {
+      // Any CAN activity holds the loop at full rate: while throttled this is
+      // the snap-back trigger, and while unthrottled it keeps the throttle
+      // from engaging against buses that are already awake
+      full_rate_until_ns = now_ns + OFFROAD_SNAPBACK_DWELL_NS;
+    }
+    const bool offroad_confirmed = !is_onroad && !ignition && !engaged &&
+                                   (device_state_seen || !onroad_seen);
+    throttled = offroad_confirmed && (now_ns >= full_rate_until_ns);
 
     rk.keepTime();
   }
