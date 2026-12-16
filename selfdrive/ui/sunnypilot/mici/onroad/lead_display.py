@@ -41,18 +41,57 @@ MAX_LEAD_SPEED = 100.0  # m/s; beyond this the radar value is not sane
 # font exactly 10% bigger than the other cars' labels (he considered an
 # underline and settled on size; no underline). The lead keeps the 39 he
 # enlarged it to earlier, so the others are derived from it, never a magic
-# number of their own. Fixed, not distance-scaled: the lead number is itself
-# fixed at every range, so only a fixed other-car size holds the 10% at any
-# comparable distance -- scaling the others down with range would bring back
-# the tiny far labels he rejected. Clutter is bounded elsewhere (max 6
-# visible, 80 m, dedupe in other_car_speeds.py). Pale cyan vs the lead's
-# white stays as a subtle second cue; size is the differentiator he chose.
+# number of their own. Clutter is bounded elsewhere (max 6 visible, 80 m,
+# dedupe in other_car_speeds.py). Pale cyan vs the lead's white stays as a
+# subtle second cue; size is the differentiator he chose.
 # A float size is fine here: draw_text_ex/measure_text_cached both just
 # multiply it by FONT_SCALE, which applies equally to lead and others, so
 # the ratio on screen is the ratio below.
 LEAD_FONT_RATIO = 1.10  # lead font = 1.10 x other-car font
 OTHER_SPEED_FONT_SIZE = LEAD_SPEED_FONT_SIZE / LEAD_FONT_RATIO  # 35.4545...
 OTHER_SPEED_COLOR = rl.Color(165, 215, 255, 220)
+
+# Distance growth (Erik, Dec 16, 2026, superseding the fixed sizes above at
+# close range): each label's size scales with its own car's distance -- far
+# cars keep exactly today's size, nearer cars grow, and the nearest are
+# bigger than anything the overlay drew before. His correction the same
+# day: today's size is the FLOOR, never shrink below it -- a far label is
+# the size it has always been, growth is only added as a car gets closer.
+# Both the lead and the other cars scale by the same factor of their own
+# distance, so at any comparable distance the lead is still 10%
+# bigger (to within the quantization step below); a nearer other car can
+# now outsize a farther lead, which is the
+# point -- size now reads as distance first, lead second (colour still
+# separates them). Linear in distance between the two anchors rather than
+# true 1/d perspective: perspective would slam into the cap by ~40 m and
+# hold it for the whole close range, while linear spreads the growth over
+# the full working range. The factor itself is the cap -- no label can
+# exceed base x SIZE_GROWTH_MAX (lead 58.5, others ~53.2; ~68/~62 px after
+# FONT_SCALE), big but nowhere near the 536 px-wide view, and the lead's
+# rect clamp measures at the scaled size so a close lead still fits.
+# The factor is quantized to SIZE_GROWTH_STEP steps: measure_text_cached
+# (system/ui/lib/text_measure.py) keeps an UNBOUNDED dict keyed by the
+# exact float font size, so a continuously varying size would grow it a
+# few entries a second forever. 21 possible factors bound the distinct
+# sizes per base font, and the ~1 px steps also kill sub-pixel shimmer as
+# a car's distance jitters. The 10% lead/other ratio then holds to within
+# one step (~1%), not exactly -- invisible, and worth the bounded cache.
+SIZE_GROWTH_MAX = 1.5  # size multiplier at SIZE_GROWTH_NEAR_M and closer
+SIZE_GROWTH_NEAR_M = 5.0  # m; full growth at/below (other cars start at 5 m)
+SIZE_GROWTH_FAR_M = 60.0  # m; today's size at/above
+SIZE_GROWTH_STEP = 0.025  # factor quantization; see above
+
+
+def distance_size_factor(d_rel: float) -> float:
+  """Label size multiplier for a car `d_rel` metres ahead: SIZE_GROWTH_MAX
+  at SIZE_GROWTH_NEAR_M or closer, 1.0 (today's size) at SIZE_GROWTH_FAR_M
+  or farther, linear between, quantized to SIZE_GROWTH_STEP steps.
+  Non-finite distance -> 1.0."""
+  if not math.isfinite(d_rel):
+    return 1.0
+  t = (SIZE_GROWTH_FAR_M - d_rel) / (SIZE_GROWTH_FAR_M - SIZE_GROWTH_NEAR_M)
+  factor = 1.0 + (SIZE_GROWTH_MAX - 1.0) * min(1.0, max(0.0, t))
+  return round(factor / SIZE_GROWTH_STEP) * SIZE_GROWTH_STEP
 
 SCREEN_MARGIN = 16
 
@@ -70,7 +109,7 @@ class LeadDisplay:
   def _draw_other_car(self, car, point) -> None:
     conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     speed_text = str(round(car.v_abs * conversion))
-    font_size = OTHER_SPEED_FONT_SIZE
+    font_size = OTHER_SPEED_FONT_SIZE * distance_size_factor(car.d_rel)
     text_size = measure_text_cached(self._font_bold, speed_text, font_size)
     # Centred both ways on the raised point over the top of the car. Not
     # clamped into the rect: the renderer already rejected off-screen
@@ -106,7 +145,8 @@ class LeadDisplay:
 
     conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     speed_text = str(round(v_lead * conversion))
-    text_size = measure_text_cached(self._font_bold, speed_text, LEAD_SPEED_FONT_SIZE)
+    font_size = LEAD_SPEED_FONT_SIZE * distance_size_factor(lead.dRel)
+    text_size = measure_text_cached(self._font_bold, speed_text, font_size)
 
     # Centre the number both ways on the raised point over the top of the
     # car. The old chevron spot (apex x, midway to the base, below the car)
@@ -127,5 +167,5 @@ class LeadDisplay:
                            max(SCREEN_MARGIN, rect.height - text_size.y - SCREEN_MARGIN)))
 
     shadow_color = rl.Color(0, 0, 0, 200)
-    rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x + 2, text_y + 2), LEAD_SPEED_FONT_SIZE, 0, shadow_color)
-    rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x, text_y), LEAD_SPEED_FONT_SIZE, 0, rl.WHITE)
+    rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x + 2, text_y + 2), font_size, 0, shadow_color)
+    rl.draw_text_ex(self._font_bold, speed_text, rl.Vector2(text_x, text_y), font_size, 0, rl.WHITE)
