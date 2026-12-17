@@ -126,11 +126,11 @@ class TestLimoLimits:
     assert 0.28 < limo_limits(16.0)[1] < 0.55
 
   def test_gap_arithmetic(self):
-    # t_follow 3.0 (asserted against long_mpc in test_longitudinal_personality)
-    # + 6 m STOP_DISTANCE; Erik, Dec 15, 2026: a default three-second gap,
-    # ~100 m at 70 mph (v1 was 2.8 s / ~94 m)
-    for mph, expected in ((30, 46.2), (50, 73.1), (70, 99.9)):
-      assert 3.0 * mph * MPH + 6.0 == pytest.approx(expected, abs=0.1)
+    # t_follow 2.8 (asserted against long_mpc in test_longitudinal_personality)
+    # + 6 m STOP_DISTANCE; the v1 gap, ~94 m at 70 mph (v2 ran 3.0 s /
+    # ~100 m from Dec 15, 2026 until Erik set it back on Dec 17, 2026)
+    for mph, expected in ((30, 43.6), (50, 68.6), (70, 93.6)):
+      assert 2.8 * mph * MPH + 6.0 == pytest.approx(expected, abs=0.1)
 
   def test_cap_never_exceeded_and_ramp_slope_is_jerk(self):
     g = LimoAcceleration()

@@ -85,6 +85,13 @@ import numpy as np
 # comma-review). The honest boundary, same shape as v1's: inside the
 # comfort band the car brakes later and gentler than stock would -- that
 # is the feature -- and the escape set is the entire safety case for it.
+#
+# Update (Erik, Dec 17, 2026): the gap is back to the v1 value -- t_follow
+# 2.8 s in long_mpc.py (~94 m at 70 mph, was 3.0 s / ~100 m in v2). No
+# comfort-brake parameter moved with it: the escapes are kinematic on the
+# actual gap (a_req, demand, aLeadK) or scale with the desired distance
+# (danger zone), so the safety case is re-checked, not re-tuned -- see
+# the review record in overlay-text-110-2026-12-17.md (comma-review).
 
 # --- Display names -----------------------------------------------------------
 # The personality-changed toast used to derive its text from the cereal enum
@@ -187,7 +194,8 @@ class LimoAcceleration:
 # --- Limo v2 comfort braking -------------------------------------------------
 #
 # What a good chauffeur actually does, in planner terms: with a big gap
-# (3.0 s in v2) there is time, so braking starts early, builds at a
+# (2.8 s; v2's 3.0 s was set back by Erik on Dec 17, 2026) there is time,
+# so braking starts early, builds at a
 # limited rate (brake jerk), and peaks low (comfort decel cap) -- the car
 # eases down on the gap instead of arriving late and braking firmly. And
 # when something genuinely needs the brakes, a chauffeur brakes: the
@@ -229,9 +237,11 @@ class LimoAcceleration:
 #     almost never fires in ordinary braking, and anything past it is
 #     definitionally not comfort braking.
 #   a_req on 1.2 / off 0.9: fires at ~114 m behind a 10 mph slower lead
-#     at 70 mph (at the 100 m nominal gap that lead already gives ~1.38,
-#     so highway closing runs on stock, deliberately) and at ~400 m
-#     from a stopped lead.
+#     at 70 mph (at the 93.6 m nominal gap that lead already gives
+#     ~1.48, so highway closing runs on stock, deliberately) and at
+#     ~400 m from a stopped lead. The crossing distances are pure
+#     kinematics on the actual gap -- they do not move with t_follow;
+#     only the at-the-nominal-gap reading does (was ~1.38 at 3.0 s).
 #   Below LIMO_BRAKE_MIN_SPEED the limiter is bypassed entirely: at
 #     creep speeds the 6 m buffer and the stop approach matter more
 #     than onset smoothness, and shouldStop escapes cover the stop.

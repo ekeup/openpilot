@@ -79,13 +79,15 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.relaxed:
-    # Limo v2: 3.0 s + STOP_DISTANCE = ~100 m at 70 mph. Erik, Dec 15,
-    # 2026: a default three-second gap, used for smoothness in both
-    # directions -- the v1 acceleration limits plus comfort braking
-    # (post-plan, escape-fenced, in longitudinal_gentle.py). This is a
-    # deliberate reversal of his Dec 13, 2026 "braking untouched" call.
-    # a_min, the MPC costs and shouldStop are still unchanged here.
-    return 3.0
+    # Limo: 2.8 s + STOP_DISTANCE = ~94 m at 70 mph. v2 (Erik, Dec 15,
+    # 2026) raised this to 3.0 s -- a default three-second gap, used for
+    # smoothness in both directions -- the v1 acceleration limits plus
+    # comfort braking (post-plan, escape-fenced, in
+    # longitudinal_gentle.py), a deliberate reversal of his Dec 13, 2026
+    # "braking untouched" call. Erik set it back to the v1 value of
+    # 2.8 s on Dec 17, 2026. a_min, the MPC costs and shouldStop are
+    # still unchanged here.
+    return 2.8
   elif personality==log.LongitudinalPersonality.standard:
     return 1.45
   elif personality==log.LongitudinalPersonality.aggressive:
