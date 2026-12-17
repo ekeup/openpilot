@@ -30,7 +30,7 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 # centred, both ways, on a point SPEED_LABEL_HEIGHT (1.3 m) above the road
 # at the vehicle, projected by ModelRenderer._map_vehicle_to_screen -- see
 # there for why a projected height rather than a pixel nudge.
-LEAD_SPEED_FONT_SIZE = 39
+LEAD_SPEED_FONT_SIZE = 42.9  # 39 x 1.10 -- Erik, Dec 17, 2026: all overlay text +10%
 MAX_LEAD_SPEED = 100.0  # m/s; beyond this the radar value is not sane
 
 # Other cars (Dec 11, 2026): pale-cyan numbers on the Honda radar tracks
@@ -39,16 +39,18 @@ MAX_LEAD_SPEED = 100.0  # m/s; beyond this the radar value is not sane
 #
 # Sizing is Erik's design call the same day: the lead is differentiated by a
 # font exactly 10% bigger than the other cars' labels (he considered an
-# underline and settled on size; no underline). The lead keeps the 39 he
-# enlarged it to earlier, so the others are derived from it, never a magic
-# number of their own. Clutter is bounded elsewhere (max 6 visible, 80 m,
-# dedupe in other_car_speeds.py). Pale cyan vs the lead's white stays as a
-# subtle second cue; size is the differentiator he chose.
+# underline and settled on size; no underline). The lead keeps the size he
+# enlarged it to earlier -- 39, raised a further 10% on Dec 17, 2026, to
+# 42.9, when he asked for every overlay label 10% bigger -- so the others
+# are derived from it, never a magic number of their own. Clutter is
+# bounded elsewhere (max 6 visible, 80 m, dedupe in other_car_speeds.py).
+# Pale cyan vs the lead's white stays as a subtle second cue; size is the
+# differentiator he chose.
 # A float size is fine here: draw_text_ex/measure_text_cached both just
 # multiply it by FONT_SCALE, which applies equally to lead and others, so
 # the ratio on screen is the ratio below.
 LEAD_FONT_RATIO = 1.10  # lead font = 1.10 x other-car font
-OTHER_SPEED_FONT_SIZE = LEAD_SPEED_FONT_SIZE / LEAD_FONT_RATIO  # 35.4545...
+OTHER_SPEED_FONT_SIZE = LEAD_SPEED_FONT_SIZE / LEAD_FONT_RATIO  # 39.0
 OTHER_SPEED_COLOR = rl.Color(165, 215, 255, 220)
 
 # Distance growth (Erik, Dec 16, 2026, superseding the fixed sizes above at
@@ -66,9 +68,12 @@ OTHER_SPEED_COLOR = rl.Color(165, 215, 255, 220)
 # true 1/d perspective: perspective would slam into the cap by ~40 m and
 # hold it for the whole close range, while linear spreads the growth over
 # the full working range. The factor itself is the cap -- no label can
-# exceed base x SIZE_GROWTH_MAX (lead 58.5, others ~53.2; ~68/~62 px after
+# exceed base x SIZE_GROWTH_MAX (lead 64.35, others 58.5; ~75/~68 px after
 # FONT_SCALE), big but nowhere near the 536 px-wide view, and the lead's
-# rect clamp measures at the scaled size so a close lead still fits.
+# rect clamp measures at the scaled size so a close lead still fits. The
+# other-car labels have no rect clamp (the renderer already rejects
+# off-screen track points), so their edge overhang grows along with the
+# text -- unchanged behaviour, watched as an in-car follow-up.
 # The factor is quantized to SIZE_GROWTH_STEP steps: measure_text_cached
 # (system/ui/lib/text_measure.py) keeps an UNBOUNDED dict keyed by the
 # exact float font size, so a continuously varying size would grow it a
