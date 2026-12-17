@@ -21,6 +21,10 @@ import numpy as np
 # `relaxed` for log/schema compatibility; Limo is its display name everywhere
 # a person can see it.
 #
+# Update (Erik, Dec 17, 2026): the ceiling is now 0.9 m/s^2, lowered from
+# the 1.0 of the original Dec 11 design described in this essay. The taper,
+# jerk and braking behaviour are unchanged.
+#
 # Which 2.0, and why the cap lives here (ACCEL_MAX audit, Dec 11, 2026):
 # opendbc ACCEL_MAX = 2.0 is the MPC's soft accel bound (long_mpc.py params),
 # the planner's initial clip and coast fallback, and half the
@@ -115,11 +119,13 @@ def personality_display_name(personality) -> str:
 # needs > 0.15 * 4.8 of command in the Honda Nidec controller), so launch
 # never relies on the PID integrator alone; a 0.7-0.8 flat ceiling would sit
 # on that threshold and risk a lurchy or integrator-reliant launch.
-LIMO_MAX_ACCEL = 1.0  # m/s^2
+# Erik, Dec 17, 2026: lowered to 0.9 -- still above the ~0.72 creep-brake
+# threshold, with a ~0.18 margin (was ~0.28 at 1.0).
+LIMO_MAX_ACCEL = 0.9  # m/s^2
 
 # Limo acceleration taper (candidate C from the log study), m/s^2 at the
-# stock breakpoints. The 1.0 ceiling above flattens its first metres per
-# second (the taper crosses 1.0 at 4 m/s); from there the taper is the cap:
+# stock breakpoints. The 0.9 ceiling above flattens its first metres per
+# second (the taper crosses 0.9 at 8 m/s); from there the taper is the cap:
 # ~0.77 at 30 mph, 0.56 at 50, 0.46 at 70 vs 0.72 stock -- clips roughly the
 # top 2% of highway commands, the clear-road resume surges, and nothing
 # about ordinary following (highway aTarget p95 is only 0.26).

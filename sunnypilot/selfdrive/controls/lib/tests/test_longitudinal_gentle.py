@@ -92,22 +92,26 @@ class TestOtherModesUntouched:
 
 
 class TestLimoLimits:
-  def test_max_accel_is_exactly_half(self):
-    # Erik: "Cut it in half for limo mode. The max." Half the MPC's 2.0.
-    assert LIMO_MAX_ACCEL == 1.0
+  def test_max_accel_ceiling(self):
+    # Erik, Dec 11, 2026: "Cut it in half for limo mode. The max" (1.0, half
+    # the MPC's 2.0); lowered to 0.9 on Dec 17, 2026 at his request.
+    assert LIMO_MAX_ACCEL == 0.9
     for v in np.arange(0, 50, 0.25):
       cap, _ = limo_limits(float(v))
-      assert cap <= 1.0
+      assert cap <= 0.9
       assert cap <= stock_cap(float(v)) + 1e-9  # never above the stock taper either
-    # the ceiling is what binds at launch, the taper from 4 m/s up
-    assert limo_limits(0.0)[0] == 1.0
-    assert limo_limits(3.9)[0] == 1.0
+    # the ceiling is what binds at launch, the taper from 8 m/s up
+    assert limo_limits(0.0)[0] == 0.9
+    assert limo_limits(3.9)[0] == 0.9
+    assert limo_limits(7.9)[0] == 0.9
+    assert limo_limits(8.1)[0] < 0.9  # taper has taken over: identical to the old 1.0 ceiling from here up
     assert limo_limits(10.0)[0] == pytest.approx(0.85)
 
   def test_launch_clears_creep_threshold(self):
-    # gas > 0 at a standstill needs > ~0.72 m/s^2 on the CR-V; 1.0 keeps
-    # real authority, a 0.7-0.8 flat ceiling would sit on the threshold
-    assert limo_limits(0.0)[0] > 0.72 + 0.2
+    # gas > 0 at a standstill needs > ~0.72 m/s^2 on the CR-V; the ceiling
+    # keeps real authority above it (margin ~0.28 at the original 1.0,
+    # ~0.18 at Erik's Dec 17, 2026 setting of 0.9)
+    assert limo_limits(0.0)[0] > 0.72 + 0.15
 
   def test_taper_and_jerk_numbers(self):
     assert LIMO_ACCEL_VALS == (1.1, 0.85, 0.5, 0.4)
@@ -144,7 +148,7 @@ class TestLimoLimits:
   def test_launch_ramp(self):
     g = LimoAcceleration()
     outs = [g.update(1.6, 0.0, True, False, DT) for _ in range(100)]
-    assert max(outs) == 1.0  # Erik's ceiling, reached by ramp not step
+    assert max(outs) == 0.9  # Erik's ceiling, reached by ramp not step
     assert outs[0] == pytest.approx(0.55 * DT)
     assert sum(o < 0.72 for o in outs) * DT == pytest.approx(0.72 / 0.55, abs=0.1)  # creep threshold ~1.3 s
 
@@ -171,7 +175,7 @@ class TestLimoLimits:
     for v in (-5.0, 0.0, 31.3, 100.0):
       cap, jerk = limo_limits(v)
       assert math.isfinite(cap) and math.isfinite(jerk)
-      assert 0 < cap <= 1.0 and jerk > 0
+      assert 0 < cap <= 0.9 and jerk > 0
 
 
   def test_limited_never_above_stock_or_below_zero_when_stock_positive(self):
