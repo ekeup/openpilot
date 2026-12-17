@@ -18,6 +18,6 @@ See the LICENSE.md file in the root directory for more details.
 BALL_RADIUS = 24
 BALL_RING_RADIUS = 35
 SPEED_ZONE_H = 48
-SPEED_FONT_SIZE = 36
+SPEED_FONT_SIZE = 39.6  # 36 x 1.10 -- Erik, Dec 17, 2026: ego-speed readout +10% too
 SPEED_USABLE_WIDTH = 54  # SIDE_PANEL_WIDTH (60) minus 3px padding per side
 SPEED_MARGIN_BOTTOM = 4
