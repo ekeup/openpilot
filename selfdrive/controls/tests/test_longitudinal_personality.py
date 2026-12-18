@@ -2,6 +2,7 @@ from cereal import log
 
 from openpilot.selfdrive.controls.lib.drive_helpers import get_lead_distance_bars
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW, get_jerk_factor
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import MODE_MAX_ACCEL, limo_limits, mode_limits
 
 PERSONALITIES = [getattr(log.LongitudinalPersonality, name) for name in log.LongitudinalPersonality.schema.enumerants]
 
@@ -40,6 +41,27 @@ class TestLongitudinalPersonality:
     # ordering of the other modes is unmoved
     assert get_T_FOLLOW(log.LongitudinalPersonality.standard) == 1.45
     assert get_T_FOLLOW(log.LongitudinalPersonality.aggressive) == 1.25
+
+  def test_accel_caps(self):
+    # Erik, Dec 17, 2026 ~21:24 EST: per-mode max acceleration --
+    # Slipstream 0.8, Aggressive 1.8, Standard 1.5, Limo 0.9. The flat
+    # modes are speed-independent pure ceilings (jerk None); Limo
+    # (relaxed) keeps its ceiling over the taper via limo_limits.
+    assert MODE_MAX_ACCEL == {"slipstream": 0.8, "aggressive": 1.8, "standard": 1.5}
+    for v in (0.0, 5.0, 10.0, 25.0, 31.3, 40.0):
+      assert mode_limits(log.LongitudinalPersonality.slipstream, v) == (0.8, None)
+      assert mode_limits(log.LongitudinalPersonality.aggressive, v) == (1.8, None)
+      assert mode_limits(log.LongitudinalPersonality.standard, v) == (1.5, None)
+      assert mode_limits(log.LongitudinalPersonality.relaxed, v) == limo_limits(v)
+    # Limo's ceiling itself is unmoved by the generalisation
+    assert mode_limits(log.LongitudinalPersonality.relaxed, 0.0)[0] == 0.9
+
+  def test_all_personalities_have_accel_cap(self):
+    # every enumerant must resolve to a cap inside the stock envelope:
+    # a personality mode_limits cannot handle raises inside the planner
+    for personality in PERSONALITIES:
+      cap, _ = mode_limits(personality, 10.0)
+      assert 0.0 < cap <= 2.0
 
   def test_lead_distance_bars_in_range(self):
     # HUD bars are packed into a 2-bit signal on cars that display them;

@@ -7,8 +7,9 @@ import pytest
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import (
   LIMO_ACCEL_BP, LIMO_ACCEL_VALS, LIMO_A_REQ_OFF, LIMO_A_REQ_ON, LIMO_BRAKE_JERK,
   LIMO_BRAKE_MIN_SPEED, LIMO_COMFORT_DECEL, LIMO_ESCAPE_DECEL, LIMO_ESCAPE_DWELL,
-  LIMO_ESCAPE_RELEASE_DECEL, LIMO_MAX_ACCEL, LimoAcceleration, LimoComfortBrake,
-  limit_positive_accel, limo_limits, personality_display_name, required_decel)
+  LIMO_ESCAPE_RELEASE_DECEL, LIMO_MAX_ACCEL, MODE_MAX_ACCEL, LimoComfortBrake,
+  ModeAcceleration, limit_positive_accel, limo_limits, mode_limits,
+  personality_display_name, personality_key, required_decel)
 
 DT = 0.05  # planner rate, DT_MDL
 MPH = 0.44704
@@ -35,18 +36,18 @@ class TestBrakingUntouched:
       raw = rng.uniform(-4.0, 0.0)
       prev = rng.uniform(-4.0, 2.0)
       cap = rng.choice([0.4, 0.46, 0.85, 1.0])
-      jerk = rng.choice([0.28, 0.4, 0.55])
+      jerk = rng.choice([0.28, 0.4, 0.55, None])  # None: the flat per-mode ceilings
       assert limit_positive_accel(raw, prev, cap, jerk, DT) == raw
 
   def test_braking_frame_after_limited_acceleration(self):
-    g = LimoAcceleration()
+    g = ModeAcceleration()
     v = 70 * MPH
     for _ in range(100):  # ramp up to the Limo cap
-      out = g.update(0.72, v, True, False, DT)
+      out = g.update(0.72, v, "relaxed", False, DT)
     assert out == pytest.approx(0.458, abs=0.001)
     # full braking demand lands in one frame, exactly, no rate limit down
-    assert g.update(-3.5, v, True, False, DT) == -3.5
-    assert g.update(-0.2, v, True, False, DT) == -0.2
+    assert g.update(-3.5, v, "relaxed", False, DT) == -3.5
+    assert g.update(-0.2, v, "relaxed", False, DT) == -0.2
 
   def test_downward_moves_never_held_up(self):
     rng = random.Random(1)
@@ -54,7 +55,7 @@ class TestBrakingUntouched:
       prev = rng.uniform(-1.0, 1.6)
       raw = rng.uniform(-4.0, prev)  # any decrease
       cap = rng.choice([0.4, 0.85, 1.0])
-      jerk = rng.choice([0.28, 0.55])
+      jerk = rng.choice([0.28, 0.55, None])
       out = limit_positive_accel(raw, prev, cap, jerk, DT)
       assert out <= raw  # the cap may pull it down sooner, never hold it up
       if raw <= cap:
@@ -72,23 +73,80 @@ class TestBrakingUntouched:
     assert 0.0 <= out <= 0.28 * DT
 
 
-class TestOtherModesUntouched:
-  """Erik, Dec 11, 2026 13:53: for now, just Limo. Test it in Limo."""
+class TestPerModeCaps:
+  """Erik, Dec 17, 2026: every mode gets a max-acceleration ceiling.
 
-  def test_non_limo_is_exact_identity(self):
-    g = LimoAcceleration()
+  (Replaces TestOtherModesUntouched, which pinned the Dec 11, 2026
+  "just Limo" scope: non-Limo modes were exact identity then. They are
+  capped now -- flat ceilings, no taper, no onset ramp -- while braking
+  stays bit-exact in every mode.)
+  """
+
+  def test_mode_max_accel_values(self):
+    # Erik's numbers, Dec 17, 2026 ~21:24 EST
+    assert MODE_MAX_ACCEL == {"slipstream": 0.8, "aggressive": 1.8, "standard": 1.5}
+
+  def test_flat_caps_are_speed_independent_pure_ceilings(self):
+    for name, cap in MODE_MAX_ACCEL.items():
+      for v in (0.0, 5.0, 10.0, 25.0, 31.3, 40.0, 45.0):
+        assert mode_limits(name, v) == (cap, None)
+
+  def test_limo_still_goes_through_limo_limits(self):
+    for v in (0.0, 5.0, 10.0, 25.0, 31.3, 40.0):
+      assert mode_limits("relaxed", v) == limo_limits(v)
+    assert mode_limits("relaxed", 0.0)[0] == LIMO_MAX_ACCEL == 0.9
+
+  def test_flat_cap_binds_immediately_no_onset_ramp(self):
+    # the flat modes have no jerk ramp: a fresh limiter caps the very
+    # first frame (unlike Limo, whose first frame is one jerk step)
+    for name, cap in MODE_MAX_ACCEL.items():
+      g = ModeAcceleration()
+      assert g.update(2.0, 0.0, name, False, DT) == cap
+      assert g.update(2.0, 31.3, name, False, DT) == cap
+
+  def test_below_cap_passes_exactly_in_flat_modes(self):
     rng = random.Random(2)
-    for _ in range(5000):
-      raw = rng.uniform(-3.5, 2.0)
-      v = rng.uniform(0.0, 45.0)
-      assert g.update(raw, v, False, False, DT) == raw
+    for name, cap in MODE_MAX_ACCEL.items():
+      g = ModeAcceleration()
+      for _ in range(2000):
+        raw = rng.uniform(-3.5, cap)
+        v = rng.uniform(0.0, 45.0)
+        assert g.update(raw, v, name, False, DT) == raw
 
-  def test_leaving_limo_restores_stock_immediately(self):
-    g = LimoAcceleration()
+  def test_braking_is_exact_identity_in_every_mode(self):
+    rng = random.Random(5)
+    for name in ("slipstream", "aggressive", "standard", "relaxed"):
+      g = ModeAcceleration()
+      for _ in range(5000):
+        raw = rng.uniform(-4.0, 0.0)
+        v = rng.uniform(0.0, 45.0)
+        assert g.update(raw, v, name, False, DT) == raw
+
+  def test_leaving_limo_restores_mode_behaviour_immediately(self):
+    g = ModeAcceleration()
     v = 70 * MPH
     for _ in range(100):
-      g.update(0.72, v, True, False, DT)
-    assert g.update(0.72, v, False, False, DT) == 0.72
+      g.update(0.72, v, "relaxed", False, DT)
+    # Standard: below its cap the stock output passes exactly, and its
+    # own ceiling applies from the same frame -- no Limo residue
+    assert g.update(0.72, v, "standard", False, DT) == 0.72
+    assert g.update(2.0, v, "standard", False, DT) == 1.5
+
+  def test_slipstream_launch_is_capped_at_its_ceiling(self):
+    # Slipstream's 0.8 binds from a standstill launch demand (stock 1.6)
+    g = ModeAcceleration()
+    assert g.update(1.6, 0.0, "slipstream", False, DT) == 0.8
+
+  def test_personality_key_shapes(self):
+    assert personality_key("standard") == "standard"
+    assert personality_key(" Relaxed ") == "relaxed"
+    assert [personality_key(i) for i in (0, 1, 2, 3)] == ["aggressive", "standard", "relaxed", "slipstream"]
+
+    class Field:
+      raw = 3
+      def __str__(self):
+        return "slipstream"
+    assert personality_key(Field()) == "slipstream"
 
 
 class TestLimoLimits:
@@ -133,11 +191,11 @@ class TestLimoLimits:
       assert 2.8 * mph * MPH + 6.0 == pytest.approx(expected, abs=0.1)
 
   def test_cap_never_exceeded_and_ramp_slope_is_jerk(self):
-    g = LimoAcceleration()
+    g = ModeAcceleration()
     v = 70 * MPH
     prev, outs = 0.0, []
     for _ in range(200):
-      out = g.update(2.0, v, True, False, DT)
+      out = g.update(2.0, v, "relaxed", False, DT)
       assert out <= 0.4581
       assert out - prev <= 0.28 * DT + 1e-9  # highway Limo jerk
       prev, outs = out, outs + [out]
@@ -146,30 +204,30 @@ class TestLimoLimits:
     assert sum(o < 0.457 for o in outs) * DT == pytest.approx(0.458 / 0.28, abs=0.1)
 
   def test_launch_ramp(self):
-    g = LimoAcceleration()
-    outs = [g.update(1.6, 0.0, True, False, DT) for _ in range(100)]
+    g = ModeAcceleration()
+    outs = [g.update(1.6, 0.0, "relaxed", False, DT) for _ in range(100)]
     assert max(outs) == 0.9  # Erik's ceiling, reached by ramp not step
     assert outs[0] == pytest.approx(0.55 * DT)
     assert sum(o < 0.72 for o in outs) * DT == pytest.approx(0.72 / 0.55, abs=0.1)  # creep threshold ~1.3 s
 
   def test_reset_publishes_stock_and_engagement_ramps_from_zero(self):
-    g = LimoAcceleration()
+    g = ModeAcceleration()
     v = 31.3
     for _ in range(50):
-      g.update(0.7, v, True, False, DT)
-    assert g.update(0.7, v, True, True, DT) == 0.7  # disengaged plan untouched
-    assert g.update(0.7, v, True, False, DT) == pytest.approx(0.28 * DT)
+      g.update(0.7, v, "relaxed", False, DT)
+    assert g.update(0.7, v, "relaxed", True, DT) == 0.7  # disengaged plan untouched
+    assert g.update(0.7, v, "relaxed", False, DT) == pytest.approx(0.28 * DT)
 
   def test_cycling_into_limo_ramps_from_actual_output(self):
-    g = LimoAcceleration()
+    g = ModeAcceleration()
     v = 31.3
-    g.update(0.3, v, False, False, DT)  # Standard, prev tracked
+    g.update(0.3, v, "standard", False, DT)  # Standard, prev tracked (0.3 < its 1.5 cap)
     # cycle into Limo mid-acceleration: continue from 0.3, do not drop to ~0
-    assert g.update(0.7, v, True, False, DT) == pytest.approx(0.3 + 0.28 * DT)
+    assert g.update(0.7, v, "relaxed", False, DT) == pytest.approx(0.3 + 0.28 * DT)
     # but a target above the Limo cap is pulled down to the cap at once
-    g2 = LimoAcceleration()
-    g2.update(0.72, v, False, False, DT)
-    assert g2.update(0.72, v, True, False, DT) == pytest.approx(0.458, abs=0.001)
+    g2 = ModeAcceleration()
+    g2.update(0.72, v, "standard", False, DT)
+    assert g2.update(0.72, v, "relaxed", False, DT) == pytest.approx(0.458, abs=0.001)
 
   def test_limits_are_finite_and_positive(self):
     for v in (-5.0, 0.0, 31.3, 100.0):
@@ -182,10 +240,10 @@ class TestLimoLimits:
     # Claude re-review invariant: in Limo the output only ever lowers a
     # positive stock target, and never through zero into braking
     rng = random.Random(3)
-    g = LimoAcceleration()
+    g = ModeAcceleration()
     for _ in range(10000):
       raw = rng.uniform(0.0, 2.0)
-      out = g.update(raw, rng.uniform(0.0, 45.0), True, False, DT)
+      out = g.update(raw, rng.uniform(0.0, 45.0), "relaxed", False, DT)
       assert 0.0 <= out <= raw
 
 

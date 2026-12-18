@@ -92,6 +92,29 @@ import numpy as np
 # actual gap (a_req, demand, aLeadK) or scale with the desired distance
 # (danger zone), so the safety case is re-checked, not re-tuned -- see
 # the review record in overlay-text-110-2026-12-17.md (comma-review).
+#
+# --- Per-mode max accel addendum (Dec 17, 2026) ------------------------------
+# Erik, Dec 17, 2026 ~21:24 EST: "Set the max acceleration to Slipstream:
+# 0.8, Aggressive 1.8, Standard 1.5, Limo 0.9." The Dec 11 "just Limo"
+# scope at the top of this file is superseded: every personality now has
+# a max-acceleration ceiling, applied by this same limiter in the
+# planner, after the stock clip, under the same conditions the Limo cap
+# has always had (positive targets only, braking bit-exact, reset
+# publishes stock). What does NOT generalise: Limo's speed taper and
+# jerk onset ramp stay Limo-only -- they are its smoothness character,
+# not its ceiling -- and comfort braking stays Limo-only. Slipstream /
+# Aggressive / Standard get flat ceilings (MODE_MAX_ACCEL below): no
+# taper, no extra ramp; the stock accel-clip slew above the limiter
+# already ramps the output they see. Limo's own numbers are untouched:
+# ceiling 0.9 over the same taper and jerk, via limo_limits.
+#
+# One flag, Erik's number notwithstanding: Slipstream's 0.8 sits only
+# ~0.08 above the CR-V's ~0.72 standstill creep-brake threshold (see
+# LIMO_MAX_ACCEL below -- the reason Limo's ceiling was never set under
+# 0.9). The cap is on aTarget, not pedal, and the PID can still command
+# past it to hold the target uphill or into wind, so launches should
+# still move -- but Slipstream launch feel is the thing to watch on the
+# first drives with this build.
 
 # --- Display names -----------------------------------------------------------
 # The personality-changed toast used to derive its text from the cereal enum
@@ -114,6 +137,14 @@ def personality_display_name(personality) -> str:
     return PERSONALITY_DISPLAY_NAMES[_PERSONALITY_ENUM_NAMES[raw]]
   name = str(personality).strip().lower()
   return PERSONALITY_DISPLAY_NAMES.get(name, str(personality).title())
+
+
+def personality_key(personality) -> str:
+  """Canonical enum-name key for a personality given as enum name, int, or capnp field."""
+  raw = getattr(personality, "raw", personality)
+  if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw < len(_PERSONALITY_ENUM_NAMES):
+    return _PERSONALITY_ENUM_NAMES[raw]
+  return str(personality).strip().lower()
 
 
 # --- Tunable constants (the one place to re-tune) ----------------------------
@@ -146,13 +177,26 @@ LIMO_ACCEL_VALS = (1.1, 0.85, 0.5, 0.4)  # m/s^2, before LIMO_MAX_ACCEL
 LIMO_JERK_BP = (0.0, 10.0, 22.0)  # m/s
 LIMO_JERK_VALS = (0.55, 0.55, 0.28)  # m/s^3
 
+# Flat max-acceleration ceilings for the non-Limo personalities (Erik,
+# Dec 17, 2026). Flat: no speed taper and no jerk onset ramp -- those
+# stay Limo-only (see the per-mode addendum in the header). Limo
+# (relaxed) is deliberately absent here: its ceiling is LIMO_MAX_ACCEL
+# over its taper, via limo_limits / mode_limits.
+MODE_MAX_ACCEL = {
+  "slipstream": 0.8,
+  "aggressive": 1.8,
+  "standard": 1.5,
+}  # m/s^2
 
-def limit_positive_accel(raw: float, prev: float, cap: float, jerk: float, dt: float) -> float:
+
+def limit_positive_accel(raw: float, prev: float, cap: float, jerk: float | None, dt: float) -> float:
   """Cap positive accel and ramp increases into positive territory.
 
   raw <= 0 always returns raw exactly -- see the proof in the header.
+  jerk None is a pure ceiling (the flat per-mode caps): no onset ramp
+  beyond what the stock path already applies.
   """
-  ceiling = min(cap, max(0.0, prev + jerk * dt))
+  ceiling = cap if jerk is None else min(cap, max(0.0, prev + jerk * dt))
   return min(raw, ceiling)
 
 
@@ -163,13 +207,35 @@ def limo_limits(v_ego: float) -> tuple[float, float]:
   return cap, jerk
 
 
-class LimoAcceleration:
-  """Limiter state, owned by the longitudinal planner. Limo only."""
+def mode_limits(personality, v_ego: float) -> tuple[float, float | None]:
+  """Effective (cap, jerk) for a personality at this speed.
+
+  Limo (relaxed) is limo_limits: ceiling over taper, with the jerk
+  onset ramp. Every other personality is its flat MODE_MAX_ACCEL
+  ceiling with jerk None (pure ceiling, speed-independent). An unknown
+  personality raises KeyError; the planner's MPC path (get_T_FOLLOW)
+  already rejects those upstream, so this is unreachable in production.
+  """
+  if personality_key(personality) == "relaxed":
+    return limo_limits(v_ego)
+  return MODE_MAX_ACCEL[personality_key(personality)], None
+
+
+class ModeAcceleration:
+  """Per-mode positive-accel limiter state, owned by the longitudinal planner.
+
+  The planner calls update for every personality; what differs is only
+  the (cap, jerk) from mode_limits. prev tracks the limited output --
+  what the car was actually asked for (identical to stock whenever
+  raw <= 0, which passes through exactly) -- so switching personalities
+  mid-acceleration ramps or caps from reality, never from a stale
+  un-limited plan.
+  """
 
   def __init__(self):
     self.prev = 0.0  # last output, m/s^2
 
-  def update(self, raw: float, v_ego: float, is_limo: bool, reset_state: bool, dt: float) -> float:
+  def update(self, raw: float, v_ego: float, personality, reset_state: bool, dt: float) -> float:
     if reset_state:
       # Disengaged / cruise uninitialised: publish the stock plan untouched
       # and forget it, so engagement always ramps from zero rather than
@@ -177,18 +243,15 @@ class LimoAcceleration:
       self.prev = 0.0
       return raw
 
-    if not is_limo:
-      # Slipstream / Aggressive / Standard: stock output, unchanged, by
-      # construction. prev still tracks it, so cycling into Limo
-      # mid-acceleration ramps from where the car actually is, not from a
-      # stale zero.
-      self.prev = float(raw)
-      return raw
-
-    cap, jerk = limo_limits(v_ego)
+    cap, jerk = mode_limits(personality, v_ego)
     out = limit_positive_accel(float(raw), self.prev, cap, jerk, dt)
     self.prev = out
     return out
+
+
+# Backwards-compatible name: this was the Limo-only limiter until the
+# Dec 17, 2026 per-mode addendum generalised it.
+LimoAcceleration = ModeAcceleration
 
 
 # --- Limo v2 comfort braking -------------------------------------------------

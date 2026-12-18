@@ -177,19 +177,23 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
     self.prev_accel_clip = accel_clip
 
-    # Limo: one positive-only limiter after the stock clip (so turn/coast
-    # limits above can only lower it further, and E2E is covered too). Any
-    # raw <= 0 passes through exactly at this stage, and every other
-    # personality returns the stock output unchanged; proof and tunable
-    # constants in longitudinal_gentle.py. Limo is the relaxed slot.
-    is_limo = sm['selfdriveState'].personality == log.LongitudinalPersonality.relaxed
+    # Per-mode max accel: one positive-only limiter after the stock clip
+    # (so turn/coast limits above can only lower it further, and E2E is
+    # covered too). Any raw <= 0 passes through exactly at this stage;
+    # each personality's ceiling (Limo's is over its taper, with its
+    # jerk onset ramp; the others are flat) and the proof are in
+    # longitudinal_gentle.py. Limo is the relaxed slot.
+    personality = sm['selfdriveState'].personality
+    is_limo = personality == log.LongitudinalPersonality.relaxed
     stock_a_target = self.output_a_target
-    # Note: limo_accel.prev tracks the stock output, not the brake-limited
-    # one; at a brake-to-accel transition its ramp starts from the deeper
-    # stock value, and the brake limiter below still clamps the result to
-    # its own floor ramp, so the transition stays smooth and conservative.
-    self.output_a_target = self.limo_accel.update(self.output_a_target, v_ego, is_limo, reset_state, self.dt)
-    if is_limo and not reset_state and 0 <= self.output_a_target < stock_a_target:
+    # Note: mode_accel.prev tracks this limiter's output (the stock
+    # output whenever raw <= 0, which passes through exactly), not the
+    # brake-limited one; at a brake-to-accel transition its ramp starts
+    # from the deeper stock value, and the brake limiter below still
+    # clamps the result to its own floor ramp, so the transition stays
+    # smooth and conservative.
+    self.output_a_target = self.mode_accel.update(self.output_a_target, v_ego, personality, reset_state, self.dt)
+    if not reset_state and 0 <= self.output_a_target < stock_a_target:
       # Anti-phantom (Claude review F1): the limiter bound on the positive
       # side, so don't hand the next MPC frame a current accel the car was
       # never asked for -- unwinding it would delay brake onset after a
