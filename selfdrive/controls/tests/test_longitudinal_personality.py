@@ -44,14 +44,15 @@ class TestLongitudinalPersonality:
 
   def test_accel_caps(self):
     # Erik, Dec 17, 2026 ~21:24 EST: per-mode max acceleration --
-    # Slipstream 0.8, Aggressive 1.8, Standard 1.5, Limo 0.9. The flat
-    # modes are speed-independent pure ceilings (jerk None); Limo
-    # (relaxed) keeps its ceiling over the taper via limo_limits.
-    assert MODE_MAX_ACCEL == {"slipstream": 0.8, "aggressive": 1.8, "standard": 1.5}
+    # Slipstream 0.8, Aggressive 1.8, Standard 1.5, Limo 0.9; revised
+    # ~21:42 EST to Aggressive 1.6, Standard 1.2. The flat modes are
+    # speed-independent pure ceilings (jerk None); Limo (relaxed) keeps
+    # its ceiling over the taper via limo_limits.
+    assert MODE_MAX_ACCEL == {"slipstream": 0.8, "aggressive": 1.6, "standard": 1.2}
     for v in (0.0, 5.0, 10.0, 25.0, 31.3, 40.0):
       assert mode_limits(log.LongitudinalPersonality.slipstream, v) == (0.8, None)
-      assert mode_limits(log.LongitudinalPersonality.aggressive, v) == (1.8, None)
-      assert mode_limits(log.LongitudinalPersonality.standard, v) == (1.5, None)
+      assert mode_limits(log.LongitudinalPersonality.aggressive, v) == (1.6, None)
+      assert mode_limits(log.LongitudinalPersonality.standard, v) == (1.2, None)
       assert mode_limits(log.LongitudinalPersonality.relaxed, v) == limo_limits(v)
     # Limo's ceiling itself is unmoved by the generalisation
     assert mode_limits(log.LongitudinalPersonality.relaxed, 0.0)[0] == 0.9

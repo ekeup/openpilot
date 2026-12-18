@@ -95,7 +95,9 @@ import numpy as np
 #
 # --- Per-mode max accel addendum (Dec 17, 2026) ------------------------------
 # Erik, Dec 17, 2026 ~21:24 EST: "Set the max acceleration to Slipstream:
-# 0.8, Aggressive 1.8, Standard 1.5, Limo 0.9." The Dec 11 "just Limo"
+# 0.8, Aggressive 1.8, Standard 1.5, Limo 0.9." Erik revised two of those
+# numbers minutes later (~21:42 EST): Aggressive 1.8 -> 1.6, Standard
+# 1.5 -> 1.2; the constants below are the revised values. The Dec 11 "just Limo"
 # scope at the top of this file is superseded: every personality now has
 # a max-acceleration ceiling, applied by this same limiter in the
 # planner, after the stock clip, under the same conditions the Limo cap
@@ -191,13 +193,15 @@ LIMO_JERK_VALS = (0.55, 0.55, 0.28)  # m/s^3
 # clips aTarget to get_max_accel(v) -- the [1.6, 1.2, 0.8, 0.6] taper --
 # before this limiter, in ACC and E2E alike, so a flat ceiling can only
 # bind where the taper sits above it: Slipstream 0.8 below ~25 m/s,
-# Standard 1.5 below ~2.5 m/s, Aggressive 1.8 never (taper max is 1.6).
-# The ceilings are Erik's stated maxima, implemented as asked; in
-# Aggressive's case the stock taper is simply already lower everywhere.
+# Standard 1.2 below 10 m/s, Aggressive 1.6 never (it equals the taper
+# max at a standstill and the taper is below it at every speed above
+# zero). The ceilings are Erik's stated maxima, implemented as asked;
+# in Aggressive's case the stock taper is simply already at or below
+# the cap everywhere.
 MODE_MAX_ACCEL = {
   "slipstream": 0.8,
-  "aggressive": 1.8,
-  "standard": 1.5,
+  "aggressive": 1.6,
+  "standard": 1.2,
 }  # m/s^2
 
 

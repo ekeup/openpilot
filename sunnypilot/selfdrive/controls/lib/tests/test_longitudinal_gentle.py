@@ -83,8 +83,9 @@ class TestPerModeCaps:
   """
 
   def test_mode_max_accel_values(self):
-    # Erik's numbers, Dec 17, 2026 ~21:24 EST
-    assert MODE_MAX_ACCEL == {"slipstream": 0.8, "aggressive": 1.8, "standard": 1.5}
+    # Erik's numbers, Dec 17, 2026 ~21:24 EST, revised ~21:42 EST
+    # (Aggressive 1.8 -> 1.6, Standard 1.5 -> 1.2)
+    assert MODE_MAX_ACCEL == {"slipstream": 0.8, "aggressive": 1.6, "standard": 1.2}
 
   def test_flat_caps_are_speed_independent_pure_ceilings(self):
     for name, cap in MODE_MAX_ACCEL.items():
@@ -130,7 +131,7 @@ class TestPerModeCaps:
     # Standard: below its cap the stock output passes exactly, and its
     # own ceiling applies from the same frame -- no Limo residue
     assert g.update(0.72, v, "standard", False, DT) == 0.72
-    assert g.update(2.0, v, "standard", False, DT) == 1.5
+    assert g.update(2.0, v, "standard", False, DT) == 1.2
 
   def test_slipstream_launch_is_capped_at_its_ceiling(self):
     # Slipstream's 0.8 binds from a standstill launch demand (stock 1.6)
@@ -164,11 +165,13 @@ class TestPerModeCaps:
     # review Q4, Dec 17, 2026 -- accepted, pinned here)
     g = ModeAcceleration()
     v = 10.0
-    assert g.update(1.5, v, "standard", False, DT) == 1.5
-    assert g.update(1.5, v, "slipstream", False, DT) == 0.8  # drop of exactly 1.5 - 0.8
+    assert g.update(1.5, v, "standard", False, DT) == 1.2
+    assert g.update(1.5, v, "slipstream", False, DT) == 0.8  # drop of exactly 1.2 - 0.8
     g2 = ModeAcceleration()
     assert g2.update(1.2, v, "slipstream", False, DT) == 0.8
-    assert g2.update(1.2, v, "standard", False, DT) == 1.2  # rise of 0.4 < 1.5 - 0.8
+    # raw above the Standard cap, so the return leg proves the cap binds
+    # rather than passing raw through (Claude review nit, Dec 17, 2026)
+    assert g2.update(1.5, v, "standard", False, DT) == 1.2  # rise of exactly 1.2 - 0.8
 
 
 class TestLimoLimits:
@@ -243,7 +246,7 @@ class TestLimoLimits:
   def test_cycling_into_limo_ramps_from_actual_output(self):
     g = ModeAcceleration()
     v = 31.3
-    g.update(0.3, v, "standard", False, DT)  # Standard, prev tracked (0.3 < its 1.5 cap)
+    g.update(0.3, v, "standard", False, DT)  # Standard, prev tracked (0.3 < its 1.2 cap)
     # cycle into Limo mid-acceleration: continue from 0.3, do not drop to ~0
     assert g.update(0.7, v, "relaxed", False, DT) == pytest.approx(0.3 + 0.28 * DT)
     # but a target above the Limo cap is pulled down to the cap at once
