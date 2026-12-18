@@ -13,7 +13,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import STOP_DISTANCE, get_T_FOLLOW
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import LIMO_DANGER_FRACTION, LIMO_LEAD_HARD_BRAKE, required_decel
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import lead_escape_inputs
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -184,7 +184,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # jerk onset ramp; the others are flat) and the proof are in
     # longitudinal_gentle.py. Limo is the relaxed slot.
     personality = sm['selfdriveState'].personality
-    is_limo = personality == log.LongitudinalPersonality.relaxed
+    # Comfort braking (below) runs under Limo and Slipstream. The gate
+    # is derived from personality directly, not from an is_limo flag,
+    # so it stands on its own next to the accel side's bookkeeping
+    # (Claude review should-fix S1). Slipstream is the drafting /
+    # fuel-economy slot, and gradual braking is where its saving is.
+    is_comfort_brake = personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.slipstream)
     stock_a_target = self.output_a_target
     # Note: mode_accel.prev tracks this limiter's output (the stock
     # output whenever raw <= 0, which passes through exactly), not the
@@ -204,14 +209,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     # Limo v2: comfort braking limiter, after the accel limiter (the two
     # work disjoint sign ranges; the accel limiter passes raw <= 0
-    # exactly). Limo only, and bypassed in E2E mode (passed as not-Limo):
-    # a vision-only obstacle has no radar state to feed the escapes, so
-    # E2E braking keeps stock behaviour exactly. Any escape condition
-    # hands the stock output through exactly; the escape set, latch and
-    # tunable constants are in longitudinal_gentle.py. The lead escapes
-    # consider BOTH radar leads -- the MPC plans against both, and a
-    # leadOne cut-out can reveal a stopped leadTwo (Claude review
-    # must-fix 2).
+    # exactly). Limo and Slipstream (Dec 17, 2026 extension), and
+    # bypassed in E2E mode (passed as not-comfort): a vision-only
+    # obstacle has no radar state to feed the escapes, so E2E braking
+    # keeps stock behaviour exactly. Any escape condition hands the
+    # stock output through exactly; the escape set, latch and tunable
+    # constants are in longitudinal_gentle.py. The lead escapes are
+    # computed by lead_escape_inputs there (both radar leads, the danger
+    # zone scaled by the active personality's own get_T_FOLLOW), so
+    # Slipstream's escapes are computed against its 1.0 s gap exactly as
+    # Limo's are against 2.8 s.
     # Deliberately NO brake-side a_desired mirror (unlike the accel F1
     # fix above): a_desired is the MPC's initial accel state next frame,
     # so pinning it to the limited output would make the stock demand
@@ -223,17 +230,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # is conservative, like ordinary actuator lag.
     a_req = None
     lead_escape = False
-    if is_limo:
-      desired_dist = get_T_FOLLOW(sm['selfdriveState'].personality) * v_ego + STOP_DISTANCE
-      for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo):
-        if lead.status:
-          lead_req = required_decel(v_ego, lead.vLead, lead.dRel, STOP_DISTANCE)
-          a_req = lead_req if a_req is None else max(a_req, lead_req)
-          lead_escape = lead_escape or (lead.aLeadK <= LIMO_LEAD_HARD_BRAKE or
-                                        lead.dRel < LIMO_DANGER_FRACTION * desired_dist)
+    if is_comfort_brake:
+      leads = tuple((lead.status, lead.vLead, lead.dRel, lead.aLeadK)
+                    for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))
+      a_req, lead_escape = lead_escape_inputs(v_ego, get_T_FOLLOW(personality), STOP_DISTANCE, leads)
     escape_state = (self.output_should_stop or force_slow_decel or self.mpc.crash_cnt >= 1 or
                     self.mpc.solution_status != 0 or lead_escape)
-    self.output_a_target = self.limo_brake.update(self.output_a_target, v_ego, is_limo and not self.is_e2e(sm),
+    self.output_a_target = self.limo_brake.update(self.output_a_target, v_ego, is_comfort_brake and not self.is_e2e(sm),
                                                   reset_state, escape_state, a_req, self.dt)
 
   def publish(self, sm, pm):

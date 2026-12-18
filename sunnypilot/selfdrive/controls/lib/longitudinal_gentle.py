@@ -76,8 +76,9 @@ import numpy as np
 # in the world... without sacrificing any safety." So v2: t_follow 2.8 ->
 # 3.0 s (long_mpc.py), the acceleration side below is unchanged, and
 # LimoComfortBrake (bottom of this file) adds comfort braking -- a decel
-# cap and a brake-jerk ramp on the planner output, Limo only, that is
-# fenced in by escape conditions which hand the stock output through
+# cap and a brake-jerk ramp on the planner output, Limo only at first
+# (extended to Slipstream on Dec 17, 2026; see the addendum below), that
+# is fenced in by escape conditions which hand the stock output through
 # exactly the moment anything safety-relevant demands more. The v1
 # braking-untouched proof above still holds for limit_positive_accel
 # itself; braking behaviour in Limo is now governed by the v2 section.
@@ -104,7 +105,9 @@ import numpy as np
 # has always had (positive targets only, braking bit-exact, reset
 # publishes stock). What does NOT generalise: Limo's speed taper and
 # jerk onset ramp stay Limo-only -- they are its smoothness character,
-# not its ceiling -- and comfort braking stays Limo-only. Slipstream /
+# not its ceiling -- and comfort braking stays Limo-only
+# (superseded the same evening by the Slipstream extension addendum
+# below). Slipstream /
 # Aggressive / Standard get flat ceilings (MODE_MAX_ACCEL below): no
 # taper and no onset ramp of their own. A pure ceiling cannot step
 # further than the stock output itself steps (min(raw, cap) is
@@ -121,6 +124,35 @@ import numpy as np
 # past it to hold the target uphill or into wind, so launches should
 # still move -- but Slipstream launch feel is the thing to watch on the
 # first drives with this build.
+# --- Slipstream extension (Dec 17, 2026) ----------------------------------
+# Erik: Slipstream is the fuel-economy mode (1.0 s gap, drafting behind a
+# lead -- a box truck is the best case), and the saving is in gradual
+# changes: every brake tap is fuel turned into heat, and every overshoot
+# is paid for twice. So the v2 comfort braking above now also runs under
+# Slipstream -- the same LimoComfortBrake, the same -1.5 m/s^2 cap, the
+# same escapes, one shared code path; the planner just passes the comfort
+# gate for both personalities (is_comfort). Nothing is re-tuned, and no
+# escape needed re-tuning: the demand escape is an absolute threshold on
+# the planner's own output, a_req and the aLeadK trigger are absolute
+# (a_req depends on STOP_DISTANCE only), and shouldStop / forceDecel /
+# crash / solver triggers are personality-independent. The one scaled
+# input is the danger zone, and it shrinks with the personality's
+# desired distance: 0.5 x (1.0 s gap + 6 m) is 18.6 m at 70 mph, vs
+# ~47 m in Limo -- closing traffic at the short gap is covered by the
+# absolute a_req escape instead (a lead 10 mph slower at Slipstream's
+# nominal 70 mph gap already needs ~4.15 m/s^2, far past the 1.2
+# trigger), which is the same property that let Limo's gap move
+# 3.0 -> 2.8 without touching a parameter. The LIMO_ constant names
+# stay: they name the shared comfort envelope, wherever it runs.
+# Braking only: the acceleration limiter above is untouched by this
+# change (Slipstream's accel cap is the accel-per-mode work),
+# Aggressive and Standard braking stay stock, and E2E braking stays
+# stock in both comfort personalities (no radar state, no escapes).
+# One honest difference of degree, not of kind: at a 1.0 s gap the
+# comfort band is entered closer to the lead than at 2.8 s, so the
+# escapes do correspondingly more of the work -- they are the safety
+# case, exactly as they are in Limo.
+
 
 # --- Display names -----------------------------------------------------------
 # The personality-changed toast used to derive its text from the cereal enum
@@ -365,12 +397,46 @@ def required_decel(v_ego: float, v_lead: float, d_rel: float, stop_distance: flo
   return (v_ego ** 2 - v_lead ** 2) / (2.0 * max(d_rel - stop_distance, 1.0))
 
 
+def lead_escape_inputs(v_ego: float, t_follow: float, stop_distance: float,
+                       leads) -> tuple[float | None, bool]:
+  """(a_req, lead_escape) for the comfort brake, from the radar leads.
+
+  leads is an iterable of (status, v_lead, d_rel, a_lead_k) tuples --
+  plain numbers, so the planner's escape wiring is unit-testable
+  off-device. BOTH radar leads are considered: the MPC plans against
+  both, and a leadOne cut-out can reveal a stopped leadTwo (Claude
+  review must-fix 2, Limo v2). a_req is the largest required_decel over
+  the present leads, or None when no lead is present -- a dropped lead
+  must not read as a gentle one. lead_escape is True when any present
+  lead is braking at or beyond the comfort cap (a lead braking that
+  hard cannot be followed within the cap) or sits inside
+  LIMO_DANGER_FRACTION of the desired distance. The danger zone is the
+  one escape input that scales, and it scales with the ACTIVE
+  personality's t_follow, passed in by the planner: Limo's 2.8 s or
+  Slipstream's 1.0 s.
+  """
+  desired_dist = t_follow * v_ego + stop_distance
+  a_req = None
+  lead_escape = False
+  for status, v_lead, d_rel, a_lead_k in leads:
+    if status:
+      lead_req = required_decel(v_ego, v_lead, d_rel, stop_distance)
+      a_req = lead_req if a_req is None else max(a_req, lead_req)
+      lead_escape = lead_escape or (a_lead_k <= LIMO_LEAD_HARD_BRAKE or
+                                    d_rel < LIMO_DANGER_FRACTION * desired_dist)
+  return a_req, lead_escape
+
+
 class LimoComfortBrake:
   """Comfort braking limiter state, owned by the longitudinal planner.
 
-  Limo only, and the planner bypasses it (is_limo=False) in E2E mode: a
-  vision-only obstacle has no radar state to feed the escapes, so E2E
-  braking keeps stock behaviour exactly.
+  Runs under Limo and Slipstream (the planner passes is_comfort for
+  either personality), and the planner bypasses it (is_comfort=False)
+  in E2E mode: a vision-only obstacle has no radar state to feed the
+  escapes, so E2E braking keeps stock behaviour exactly. One instance
+  serves both personalities, so cycling between them mid-event carries
+  the floor and the escape latch across -- the state is the car's, not
+  the mode's.
   """
 
   def __init__(self):
@@ -380,7 +446,7 @@ class LimoComfortBrake:
     self.a_req_latched = False
     self.seeded = False  # floor seeded from a real output since reset
 
-  def update(self, raw: float, v_ego: float, is_limo: bool, reset_state: bool,
+  def update(self, raw: float, v_ego: float, is_comfort: bool, reset_state: bool,
              escape_state: bool, a_req: float | None, dt: float) -> float:
     raw = float(raw)
     # Bound the jerk/dwell math: the planner passes a nominal dt, and a
@@ -398,21 +464,22 @@ class LimoComfortBrake:
       self.seeded = False
       return raw
 
-    if not is_limo:
-      # Slipstream / Aggressive / Standard (and Limo in E2E mode): stock
+    if not is_comfort:
+      # Aggressive / Standard (and Limo / Slipstream in E2E mode): stock
       # output, unchanged, by construction. The floor still tracks the
-      # actual output, so entering Limo starts from where the car
-      # really is -- but the escape latch is FROZEN, not cleared: an
-      # E2E/DEC interlude mid-event must not drop the dwell guarantee
-      # (Claude code review). Only the output needs to be stock here.
+      # actual output, so entering a comfort personality starts from
+      # where the car really is -- but the escape latch is FROZEN, not
+      # cleared: an E2E/DEC interlude mid-event must not drop the dwell
+      # guarantee (Claude code review). Only the output needs to be
+      # stock here.
       self.floor = min(raw, 0.0)
       self.seeded = True
       return raw
 
     if not self.seeded:
-      # First Limo frame after a reset: seed the floor from this frame's
-      # stock output instead of ramping up from zero into a braking
-      # situation that is already developed (Claude code review).
+      # First comfort frame after a reset: seed the floor from this
+      # frame's stock output instead of ramping up from zero into a
+      # braking situation that is already developed (Claude code review).
       self.floor = min(raw, 0.0)
       self.seeded = True
 

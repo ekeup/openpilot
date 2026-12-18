@@ -1,3 +1,4 @@
+import inspect
 import math
 import random
 
@@ -7,9 +8,10 @@ import pytest
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import (
   LIMO_ACCEL_BP, LIMO_ACCEL_VALS, LIMO_A_REQ_OFF, LIMO_A_REQ_ON, LIMO_BRAKE_JERK,
   LIMO_BRAKE_MIN_SPEED, LIMO_COMFORT_DECEL, LIMO_ESCAPE_DECEL, LIMO_ESCAPE_DWELL,
-  LIMO_ESCAPE_RELEASE_DECEL, LIMO_MAX_ACCEL, MODE_MAX_ACCEL, LimoComfortBrake,
-  ModeAcceleration, limit_positive_accel, limo_limits, mode_limits,
-  personality_display_name, personality_key, required_decel)
+  LIMO_ESCAPE_RELEASE_DECEL, LIMO_MAX_ACCEL, MODE_MAX_ACCEL, LimoAcceleration,
+  LimoComfortBrake, ModeAcceleration, lead_escape_inputs, limit_positive_accel,
+  limo_limits, mode_limits, personality_display_name, personality_key,
+  required_decel)
 
 DT = 0.05  # planner rate, DT_MDL
 MPH = 0.44704
@@ -303,7 +305,7 @@ class TestLimoComfortBrake:
   V = 70 * MPH  # highway
 
   def run(self, brake, raws, **kw):
-    args = dict(v_ego=self.V, is_limo=True, reset_state=False, escape_state=False, a_req=None, dt=DT)
+    args = dict(v_ego=self.V, is_comfort=True, reset_state=False, escape_state=False, a_req=None, dt=DT)
     args.update(kw)
     return [brake.update(raw, **args) for raw in raws]
 
@@ -427,8 +429,9 @@ class TestLimoComfortBrake:
     assert outs[-1] == -1.0
     assert all(abs(o) <= 1.5 + 1e-9 for o in outs[1:])
 
-  def test_non_limo_is_exact_identity(self):
-    # task test (iii): other personalities never see the brake limiter
+  def test_non_comfort_is_exact_identity(self):
+    # task test (iii): with the comfort gate off (Aggressive / Standard,
+    # or a comfort personality in E2E mode) the output is stock exactly
     b = LimoComfortBrake()
     rng = random.Random(4)
     for _ in range(5000):
@@ -457,14 +460,15 @@ class TestLimoComfortBrake:
     assert b2.update(-1.0, self.V, True, False, False, None, DT) == -1.0
 
   def test_latch_survives_bypass_interlude(self):
-    # an E2E/DEC interlude (is_limo=False) returns stock but must not
+    # an E2E/DEC interlude (is_comfort=False) returns stock but must not
     # clear the escape latch or its dwell (Claude review should-fix)
     b = LimoComfortBrake()
     assert b.update(-1.8, self.V, True, False, True, None, DT) == -1.8  # escape
     for _ in range(10):  # bypassed: stock out, latch frozen
       assert b.update(-0.5, self.V, False, False, False, None, DT) == -0.5
     assert b.escaped
-    # back in Limo, still inside the dwell: an in-band firm demand still
+    # back in a comfort personality, still inside the dwell: an in-band
+    # firm demand still
     # passes exactly (comfort would cap it at LIMO_COMFORT_DECEL)
     assert b.update(-1.9, self.V, True, False, False, None, DT) == -1.9
 
@@ -491,6 +495,212 @@ class TestLimoComfortBrake:
     b = LimoComfortBrake()
     self.run(b, [-1.9] * 100)
     assert b.update(0.8, self.V, True, False, False, None, DT) == 0.8
+
+
+class TestSlipstreamComfortBrake:
+  """Dec 17, 2026: the comfort brake also runs under Slipstream.
+
+  The substantive coverage is the regime battery below: one scripted
+  drive through every regime the Limo tests pin, run under the comfort
+  gate, meeting the same per-segment expectations. The planner-side
+  escape wiring (both leads, danger zone scaled by the active
+  personality's t_follow) is pinned separately in TestLeadEscapeInputs
+  on the extracted pure function; the gate itself -- which
+  personalities raise it, the E2E bypass -- is a two-line planner
+  expression verified in the device pre-flight, the same limit the
+  Limo wiring has always had. The limiter class takes no personality
+  input at all; the signature pin below is what keeps that true.
+  """
+  V = 70 * MPH
+
+  @staticmethod
+  def _segments():
+    V = TestSlipstreamComfortBrake.V
+    # (name, [(raw, v_ego, reset_state, escape_state, a_req), ...])
+    return [
+      ("engage", [(0.0, V, False, False, None)]),
+      ("gentle_ramp", [(-1.2 * i / 40, V, False, False, None) for i in range(41)]),
+      ("hold", [(-1.2, V, False, False, None)] * 40),
+      ("cap_binds", [(-1.9, V, False, False, None)] * 100),
+      ("demand_escape", [(-2.5, V, False, False, None)] * 10),
+      ("release_1", [(-1.0, V, False, False, None)] * 40),
+      ("state_escape", [(-0.8, V, False, True, None)] * 5),
+      ("dwell", [(-1.9, V, False, False, None)] * 20),
+      ("release_2", [(-1.0, V, False, False, None)] * 40),
+      ("a_req_escape", [(-1.8, V, False, False, 1.3)] * 5),
+      ("a_req_band", [(-1.8, V, False, False, 1.0)] * 30),
+      ("a_req_dropout", [(-1.8, V, False, False, None)] * 30),
+      ("release_3", [(-1.0, V, False, False, 0.8)] * 40),
+      ("creep", [(-1.9, 4.0, False, False, None)] * 10),
+      ("positive", [(0.8, V, False, False, None)] * 10),
+      ("reset", [(-1.9, V, True, False, None)]),
+      ("reengage", [(-1.9, V, False, False, None)] * 50),
+    ]
+
+  def _drive(self, segments):
+    brake = LimoComfortBrake()
+    outs, spans = [], {}
+    for name, frames in segments:
+      start = len(outs)
+      for raw, v, reset, esc, a_req in frames:
+        outs.append(brake.update(raw, v, True, reset, esc, a_req, DT))
+      spans[name] = (start, len(outs))
+    return brake, outs, spans
+
+  def test_slipstream_meets_every_regime_expectation(self):
+    _, outs, spans = self._drive(self._segments())
+
+    def seg(name):
+      lo, hi = spans[name]
+      return outs[lo:hi]
+
+    assert seg("gentle_ramp")[-1] == pytest.approx(-1.2)
+    assert seg("hold")[-1] == pytest.approx(-1.2)
+    cap = seg("cap_binds")
+    assert min(cap) == pytest.approx(LIMO_COMFORT_DECEL)
+    assert all(o >= LIMO_COMFORT_DECEL for o in cap)
+    assert seg("demand_escape") == [-2.5] * 10  # stock exactly, same frame
+    assert seg("state_escape") == [-0.8] * 5
+    assert seg("dwell") == [-1.9] * 20  # latch holds: stock, not the cap
+    assert seg("a_req_escape") == [-1.8] * 5
+    assert seg("a_req_band") == [-1.8] * 30  # hysteresis: still escaped
+    assert seg("a_req_dropout") == [-1.8] * 30  # dropout cannot release
+    assert seg("release_1")[-1] == -1.0 and seg("release_2")[-1] == -1.0 and seg("release_3")[-1] == -1.0
+    assert seg("creep") == [-1.9] * 10  # below min speed: bypassed entirely
+    assert seg("positive") == [0.8] * 10
+    assert seg("reset") == [-1.9]  # disengaged plan untouched
+    assert seg("reengage")[0] == LIMO_COMFORT_DECEL  # seeded at the cap, no ramp-up
+    assert all(o == LIMO_COMFORT_DECEL for o in seg("reengage"))
+
+  def test_brake_signature_has_no_personality_input(self):
+    # the contract that makes "identical under Limo and Slipstream" a
+    # property of the code rather than of the tests: update() takes the
+    # comfort gate and nothing personality-shaped, so no personality
+    # branch can be added inside the class without breaking this pin
+    # (Claude review S3)
+    assert set(inspect.signature(LimoComfortBrake.update).parameters) == \
+      {"self", "raw", "v_ego", "is_comfort", "reset_state", "escape_state", "a_req", "dt"}
+
+  def test_brake_run_is_deterministic(self):
+    # two identical runs give identical outputs and identical internal
+    # state, frame by frame -- a reproducibility pin only. It does NOT
+    # compare personalities: the class has no personality input to
+    # compare (see the signature pin above), so there is nothing in the
+    # class that could make Limo and Slipstream differ.
+    segments = self._segments()
+    _, outs_a, _ = self._drive(segments)
+    _, outs_b, _ = self._drive(segments)
+    assert outs_a == outs_b
+
+    b_a, b_b = LimoComfortBrake(), LimoComfortBrake()
+    for _, frames in segments:
+      for raw, v, reset, esc, a_req in frames:
+        assert b_a.update(raw, v, True, reset, esc, a_req, DT) == \
+               b_b.update(raw, v, True, reset, esc, a_req, DT)
+        assert (b_a.floor, b_a.escaped, b_a.a_req_latched, b_a.seeded) == \
+               (b_b.floor, b_b.escaped, b_b.a_req_latched, b_b.seeded)
+
+  def test_drafting_traffic_wave(self):
+    # Erik's use case: behind a steady lead (the box truck) in a traffic
+    # wave -- repeated slow-downs deeper than the cap. The cap binds in
+    # every wave, nothing is ever held on release, and the pull-away
+    # frames pass untouched.
+    b = LimoComfortBrake()
+    wave = []
+    for _ in range(6):
+      wave += [-1.9 * i / 30 for i in range(31)]  # ease in over 1.5 s
+      wave += [-1.9] * 40  # hold
+      wave += [-1.9 * (1 - i / 15) for i in range(16)]  # ease out
+      wave += [0.2] * 30  # lead pulls away
+    outs = [b.update(r, self.V, True, False, False, None, DT) for r in wave]
+    assert min(outs) == pytest.approx(LIMO_COMFORT_DECEL)
+    assert all(o >= LIMO_COMFORT_DECEL for o in outs)
+    # every pull-away segment is the stock 0.2 from its first frame:
+    # brake release is never held up, wave after wave
+    stride = 31 + 40 + 16 + 30
+    for cycle in range(6):
+      base = cycle * stride + 31 + 40 + 16
+      assert outs[base:base + 30] == [0.2] * 30
+
+  def test_mode_cycling_shares_one_limiter_state(self):
+    # one planner-owned instance serves both comfort personalities: an
+    # escape latched under Slipstream is still latched after cycling to
+    # Limo inside the dwell, cycling to Standard returns stock at once,
+    # and re-entering Slipstream resumes from the tracked floor
+    b = LimoComfortBrake()
+    assert b.update(-1.8, self.V, True, False, True, None, DT) == -1.8  # Slipstream: state escape
+    assert b.update(-1.9, self.V, True, False, False, None, DT) == -1.9  # Limo now: latch holds
+    assert b.escaped
+    assert b.update(0.72, self.V, False, False, False, None, DT) == 0.72  # Standard: stock at once
+    assert b.escaped  # the bypass frame must not clear the latch (S4)
+    assert b.floor == 0.0  # ...but the floor tracked the real output
+    for _ in range(40):  # shallow demand past the dwell works the latch out
+      b.update(-1.0, self.V, True, False, False, None, DT)
+    assert not b.escaped
+    # the floor tracked the real output throughout: no step to the cap
+    assert b.update(-1.5, self.V, True, False, False, None, DT) == pytest.approx(-1.0 - LIMO_BRAKE_JERK * DT)
+
+
+class TestLeadEscapeInputs:
+  """The planner's escape wiring, extracted into longitudinal_gentle
+  (Claude review Q4): both leads considered, a_req the max over them,
+  and the danger zone scaled by the ACTIVE personality's t_follow --
+  the one place a wrong-personality constant could silently enter the
+  Slipstream safety case.
+  """
+  V = 70 * MPH  # 31.29 m/s
+  STOP = 6.0  # STOP_DISTANCE, long_mpc.py
+
+  @staticmethod
+  def lead(v_lead, d_rel, a_lead_k=0.0, status=True):
+    return (status, v_lead, d_rel, a_lead_k)
+
+  def test_no_lead_present(self):
+    assert lead_escape_inputs(self.V, 1.0, self.STOP, []) == (None, False)
+    absent = [self.lead(0.0, 10.0, status=False), self.lead(0.0, 10.0, status=False)]
+    assert lead_escape_inputs(self.V, 1.0, self.STOP, absent) == (None, False)
+
+  def test_slipstream_danger_zone_scales_with_its_own_gap(self):
+    # Slipstream desired distance at 70 mph: 1.0 * 31.29 + 6 = 37.3 m,
+    # danger inside 18.6 m. A same-speed lead (a_req 0, not braking)
+    # escapes at 15 m and not at 25 m...
+    same_speed = lambda d: [self.lead(self.V, d)]
+    assert lead_escape_inputs(self.V, 1.0, self.STOP, same_speed(15.0)) == (0.0, True)
+    assert lead_escape_inputs(self.V, 1.0, self.STOP, same_speed(25.0)) == (0.0, False)
+    # ...while under Limo's 2.8 s the 25 m case DOES escape (danger
+    # inside ~46.8 m): the t_follow argument is really used, so the
+    # planner passing the active personality's value is pinned
+    assert lead_escape_inputs(self.V, 2.8, self.STOP, same_speed(25.0)) == (0.0, True)
+
+  def test_both_leads_considered_and_a_req_is_the_max(self):
+    # leadOne absent, leadTwo stopped at 100 m: the stopped second lead
+    # still drives a_req (the cut-out case, Claude must-fix 2 in Limo v2)
+    leads = [self.lead(0.0, 10.0, status=False), self.lead(0.0, 100.0)]
+    a_req, escape = lead_escape_inputs(self.V, 1.0, self.STOP, leads)
+    assert a_req == pytest.approx(self.V ** 2 / (2 * (100.0 - self.STOP)))
+    assert a_req >= LIMO_A_REQ_ON
+    assert not escape  # far away and not itself braking: a_req's job, not the zone's
+    # and with a gently closing leadOne added, a_req stays the max
+    leads = [self.lead(self.V - 1.0, 60.0), self.lead(0.0, 100.0)]
+    a_req2, _ = lead_escape_inputs(self.V, 1.0, self.STOP, leads)
+    assert a_req2 == a_req
+
+  def test_lead_hard_brake_trigger_is_absolute(self):
+    # a lead braking at/beyond the comfort cap escapes from any
+    # distance; just inside the cap it does not (same-speed, far lead,
+    # so nothing else can fire)
+    assert lead_escape_inputs(self.V, 1.0, self.STOP, [self.lead(self.V, 30.0, -1.6)])[1]
+    assert not lead_escape_inputs(self.V, 1.0, self.STOP, [self.lead(self.V, 30.0, -1.4)])[1]
+
+  def test_slipstream_highway_closing_escapes_on_a_req(self):
+    # Claude review Q1 arithmetic, pinned: a lead 10 mph slower at
+    # Slipstream's nominal 70 mph gap needs ~4.15 m/s^2 -- far past the
+    # 1.2 trigger, so highway closing in Slipstream runs on stock and
+    # the comfort path serves gentle slow-downs, by design
+    v_lead = self.V - 10 * MPH
+    a_req, _ = lead_escape_inputs(self.V, 1.0, self.STOP, [self.lead(v_lead, 37.3)])
+    assert a_req == pytest.approx(4.15, abs=0.02)
+    assert a_req >= LIMO_A_REQ_ON
 
 
 class TestDisplayName:

@@ -37,9 +37,9 @@ class LongitudinalPlannerSP:
     # personality, applied by the planner after the stock clip;
     # see longitudinal_gentle.py)
     self.mode_accel = ModeAcceleration()
-    # Limo v2 comfort braking limits (Limo only, bypassed when the E2E
-    # source is active, applied by the planner after the accel limiter;
-    # see longitudinal_gentle.py)
+    # Limo v2 comfort braking limits (Limo and Slipstream, bypassed
+    # when the E2E source is active, applied by the planner after the
+    # accel limiter; see longitudinal_gentle.py)
     self.limo_brake = LimoComfortBrake()
 
     self.output_v_target = 0.
