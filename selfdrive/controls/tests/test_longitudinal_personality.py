@@ -2,7 +2,7 @@ from cereal import log
 
 from openpilot.selfdrive.controls.lib.drive_helpers import get_lead_distance_bars
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW, get_jerk_factor
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import MODE_MAX_ACCEL, limo_limits, mode_limits
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_gentle import MODE_MAX_ACCEL, limo_limits, mode_limits, personality_key
 
 PERSONALITIES = [getattr(log.LongitudinalPersonality, name) for name in log.LongitudinalPersonality.schema.enumerants]
 
@@ -62,6 +62,17 @@ class TestLongitudinalPersonality:
     for personality in PERSONALITIES:
       cap, _ = mode_limits(personality, 10.0)
       assert 0.0 < cap <= 2.0
+
+  def test_personality_key_matches_schema(self):
+    # personality_key's ordinal table must match the real schema order
+    # (cereal/log.capnp: aggressive 0, standard 1, relaxed 2,
+    # slipstream 3) for both input shapes the planner can produce:
+    # the schema constant and its raw ordinal (Claude review blocking
+    # check, Dec 17, 2026 -- the gentle suite cannot catch a swap,
+    # it never touches cereal)
+    for name, value in log.LongitudinalPersonality.schema.enumerants.items():
+      assert personality_key(getattr(log.LongitudinalPersonality, name)) == name
+      assert personality_key(value) == name
 
   def test_lead_distance_bars_in_range(self):
     # HUD bars are packed into a 2-bit signal on cars that display them;

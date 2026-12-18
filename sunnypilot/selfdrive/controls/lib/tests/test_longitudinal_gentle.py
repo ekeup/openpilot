@@ -148,6 +148,28 @@ class TestPerModeCaps:
         return "slipstream"
     assert personality_key(Field()) == "slipstream"
 
+  def test_unknown_personality_fails_loudly(self):
+    # an unhandled personality must raise, never silently pick a cap:
+    # the same contract get_T_FOLLOW has upstream in the planner
+    # (Claude review should-fix, Dec 17, 2026)
+    with pytest.raises(KeyError):
+      mode_limits("sport", 10.0)
+    with pytest.raises(KeyError):
+      ModeAcceleration().update(1.0, 10.0, "sport", False, DT)
+
+  def test_mode_switch_step_is_bounded_by_cap_difference(self):
+    # the one step a pure ceiling adds over stock: a driver-initiated
+    # personality switch mid-acceleration moves the output by at most
+    # the difference between the two caps, in a single frame (Claude
+    # review Q4, Dec 17, 2026 -- accepted, pinned here)
+    g = ModeAcceleration()
+    v = 10.0
+    assert g.update(1.5, v, "standard", False, DT) == 1.5
+    assert g.update(1.5, v, "slipstream", False, DT) == 0.8  # drop of exactly 1.5 - 0.8
+    g2 = ModeAcceleration()
+    assert g2.update(1.2, v, "slipstream", False, DT) == 0.8
+    assert g2.update(1.2, v, "standard", False, DT) == 1.2  # rise of 0.4 < 1.5 - 0.8
+
 
 class TestLimoLimits:
   def test_max_accel_ceiling(self):

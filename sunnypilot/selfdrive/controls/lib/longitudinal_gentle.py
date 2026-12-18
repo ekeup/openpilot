@@ -104,9 +104,13 @@ import numpy as np
 # jerk onset ramp stay Limo-only -- they are its smoothness character,
 # not its ceiling -- and comfort braking stays Limo-only. Slipstream /
 # Aggressive / Standard get flat ceilings (MODE_MAX_ACCEL below): no
-# taper, no extra ramp; the stock accel-clip slew above the limiter
-# already ramps the output they see. Limo's own numbers are untouched:
-# ceiling 0.9 over the same taper and jerk, via limo_limits.
+# taper and no onset ramp of their own. A pure ceiling cannot step
+# further than the stock output itself steps (min(raw, cap) is
+# 1-Lipschitz in raw); the one genuinely new step is a driver-initiated
+# personality switch mid-acceleration, bounded by the difference
+# between the two caps -- accepted in Claude's Dec 17, 2026 review and
+# pinned in the tests. Limo's own numbers are untouched: ceiling 0.9
+# over the same taper and jerk, via limo_limits.
 #
 # One flag, Erik's number notwithstanding: Slipstream's 0.8 sits only
 # ~0.08 above the CR-V's ~0.72 standstill creep-brake threshold (see
@@ -182,6 +186,14 @@ LIMO_JERK_VALS = (0.55, 0.55, 0.28)  # m/s^3
 # stay Limo-only (see the per-mode addendum in the header). Limo
 # (relaxed) is deliberately absent here: its ceiling is LIMO_MAX_ACCEL
 # over its taper, via limo_limits / mode_limits.
+#
+# Binding envelope in this tree (verified Dec 17, 2026): the planner
+# clips aTarget to get_max_accel(v) -- the [1.6, 1.2, 0.8, 0.6] taper --
+# before this limiter, in ACC and E2E alike, so a flat ceiling can only
+# bind where the taper sits above it: Slipstream 0.8 below ~25 m/s,
+# Standard 1.5 below ~2.5 m/s, Aggressive 1.8 never (taper max is 1.6).
+# The ceilings are Erik's stated maxima, implemented as asked; in
+# Aggressive's case the stock taper is simply already lower everywhere.
 MODE_MAX_ACCEL = {
   "slipstream": 0.8,
   "aggressive": 1.8,
@@ -249,8 +261,9 @@ class ModeAcceleration:
     return out
 
 
-# Backwards-compatible name: this was the Limo-only limiter until the
-# Dec 17, 2026 per-mode addendum generalised it.
+# The pre-generalisation name, kept as an import alias only: update()'s
+# signature changed in the Dec 17, 2026 per-mode addendum (personality
+# replaces is_limo), so old callers must be updated, not just re-imported.
 LimoAcceleration = ModeAcceleration
 
 
